@@ -49,10 +49,11 @@ def translate(path, output, glslang, cross):
             # Link both stages together so automatic varying locations are assigned as a pair.
             run([glslang, "-G", "-l", "--auto-map-bindings", "--auto-map-locations",
                  "scene.vert", "scene.frag"], folder)
+            record["metal_binding_model"] = "decoration"
             for suffix in ("vert", "frag"):
                 binary = f"{suffix}.spv"
                 options = ["--fixup-clipspace"] if suffix == "vert" else []
-                run([cross, binary, "--msl", "--msl-version", "20100", *options,
+                run([cross, binary, "--msl", "--msl-version", "20100", "--msl-decoration-binding", *options,
                      "--rename-entry-point", "main", f"scene_{suffix}", suffix,
                      "--output", f"scene.{suffix}.metal"], folder)
                 reflection = json.loads(run([cross, binary, "--reflect"], folder))
@@ -69,12 +70,20 @@ def main():
     parser.add_argument("session", type=Path, help="One session directory under RT32_METAL_EXPORT")
     parser.add_argument("output", type=Path, help="New directory for generated files")
     parser.add_argument("--jobs", type=int, default=2)
+    parser.add_argument("--draw-only", action="store_true", help="Translate the program used by geometry.rt32")
     args = parser.parse_args()
     glslang = shutil.which("glslangValidator") or shutil.which("glslang")
     cross = shutil.which("spirv-cross")
     if not glslang or not cross:
         parser.error("Install glslang and spirv-cross for offline translation")
     captures = sorted(args.session.glob("*.json"))
+    if args.draw_only:
+        try:
+            draw = json.loads((args.session / "geometry.rt32").read_text(encoding="utf-8"))
+            link = draw["link"]
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            parser.error(f"Cannot read geometry.rt32: {error}")
+        captures = [path for path in captures if path.stem == link]
     if not captures or args.jobs < 1:
         parser.error("Choose a session with JSON captures and a positive worker count")
     args.output.mkdir(parents=True, exist_ok=False)

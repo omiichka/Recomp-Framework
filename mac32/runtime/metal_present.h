@@ -18,3 +18,6 @@
 
 // Called with the linking context current. Captures the sources actually submitted to the driver.
 void rt32_export_program(unsigned int program, const char *directory);
+
+void rt32_export_draw(unsigned int frame, unsigned int draw, unsigned int mode, int count,
+                      unsigned int index_type, unsigned int offset, int base_vertex);

@@ -38,3 +38,77 @@ presenter. Runtime uniform values, texture units, buffer layouts, vertex streams
 render targets and depth/blend state must be mapped at draw time. The GL and
 SPIR-V locations in bindings.json are separate namespaces. The vertex conversion
 maps clip depth to Metal. Viewport orientation still needs a decision per target.
+
+## Stage 2 · Replay a single mesh on Apple Silicon
+
+Set RT32_METAL_EXPORT to a private absolute folder outside the repo and
+RT32_METAL_DRAW=3600 for the first supported indexed draw with at least
+96 indices in frame 3600. To select a specific draw, set RT32_METAL_DRAW=3600:125.
+Frame and draw numbers start at 1. Capture also works with the usual presenter.
+Disable both variables for normal play. Buffer readbacks stall the GL thread.
+
+The log prints the path to geometry.rt32 on success. A frame without an eligible
+draw produces no geometry. Only non-instanced glDrawElementsBaseVertex triangle
+lists with buffer-backed indices and no primitive restart are supported. The
+snapshot stores rebased indices, individual vertex streams and uniform blocks.
+Packed bitfield attributes and client arrays are skipped.
+
+Run from the framework root with your own local session. Use a new output path
+for each invocation. Keep captures and generated files private.
+
+```sh
+session="/path/to/session"
+xcrun swift mac32/tools/metal_replay.swift "$session/geometry.rt32" "$session/mesh.png" --wire
+python3 mac32/tools/metal_programs.py "$session" "$session/msl" --draw-only
+xcrun swift mac32/tools/metal_replay.swift "$session/geometry.rt32" "$session/vertex.png" --programs "$session/msl"
+```
+
+The first command fits the mesh to an orthographic camera using the lowest
+float3/float4 attribute. Insert --position 3 before --wire to pick another
+location. Omit --wire to fill triangles. The converter keeps SPIR-V resource
+bindings for the third command, which runs the translated vertex shader.
+The shader must use compatible named streams and uniform blocks with unique
+bindings. Vertex textures and loose uniforms are unsupported. Both modes use
+a diagnostic fragment shader, no face culling, less-equal depth testing and
+a fresh target of the original viewport size. Materials and blend state are
+not replayed. The game still renders its scene in OpenGL.
+
+## Stage 3 · Replay a textured material
+
+For a fresh capture, set RT32_METAL_MATERIAL=1 alongside RT32_METAL_EXPORT
+and RT32_METAL_DRAW. It is independent of the on-screen Metal presenter.
+One example for the app installed in Applications follows. The settings only
+affect this process. Replace 3600 with a frame in gameplay.
+
+```sh
+RT32_METAL_EXPORT="$HOME/Library/Caches/RT32Metal" RT32_METAL_DRAW=3600 \
+RT32_METAL_MATERIAL=1 "/Applications/BioShock Infinite.app/Contents/MacOS/BioShock3"
+```
+
+The variables require an app built from the updated source. The draw log gives
+the path to geometry.rt32. Keep its JSON and image-*.bin files together. From
+the framework root, substitute the actual session directory below. If you have
+already converted this draw with the stage 2 converter, reuse its msl folder
+and skip the Python command.
+
+```sh
+session="/path/to/session"
+python3 mac32/tools/metal_programs.py "$session" "$session/msl" --draw-only
+xcrun swift mac32/tools/metal_replay.swift "$session/geometry.rt32" "$session/material.png" --material "$session/msl"
+```
+
+This mode uses both translated stages and captures individual sampler2D uniforms
+by name. The draw's GL unit identifies the source image, while the SPIR-V
+decoration selects the Metal argument slot. Textures sharing one GL name use
+one local image with separate sampling states. Only the selected draw is read
+back. The image budget is 96 MiB of decoded data. GL readback can pause the game.
+
+Supported inputs include normalized RGBA8, sRGB and RGBA16F conversions, available
+mip levels, swizzles, repeat, mirrored repeat, edge clamping and standard min/mag
+filtering. Output is an opaque RGB preview in a single RGBA8 attachment. Input
+rows preserve GL texture coordinate indexing. This preview does not reproduce
+the surrounding framebuffer, post-processing, blend history or the game's depth
+state. It excludes cube maps, multisampling, shadow samplers, sampler arrays,
+integer textures, vertex textures, custom LOD/anisotropy, loose numeric uniforms
+and multiple render targets. Missing captured resources can prevent material
+replay. Geometry-only replay remains available with the same capture.

@@ -607,6 +607,15 @@ void gl_trace(const char *name) {
 
 // RT32_TRACE_GLARGS=glTexImage2D,glTexParameteri,...: log selected calls with raw argument words
 void gl_trace_args(const char *name, CPU *c, int nslots) {
+    if (name[2] == 'D' && name[3] == 'r' && name[6] == 'E') {
+        static int capture = -1;
+        if (capture < 0)
+            capture = getenv("RT32_METAL_DRAW") && getenv("RT32_METAL_EXPORT");
+        if (capture && !strcmp(name, "glDrawElementsBaseVertex")) {
+            extern volatile int host_present_count;
+            rt32_export_draw(host_present_count + 1, gl_draws_frame, ARG(0), (int)ARG(1), ARG(2), ARG(3), (int)ARG(4));
+        }
+    }
     if (gl_lean > 0)
         return;
     static const char *selected = (const char *)-1;
