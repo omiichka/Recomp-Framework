@@ -299,7 +299,7 @@ static BOOL add_images(NSArray *resources, NSDictionary *material, NSMutableDict
     return YES;
 }
 
-static NSDictionary *pipeline_for(NSString *key, MTLVertexDescriptor *layout) {
+static NSDictionary *pipeline_for(NSString *key, MTLVertexDescriptor *layout, id<MTLTexture> color, BOOL preview) {
     // One fixed shader pair, attachment formats, sample count and blend mode per run.
     id cached = pipelines[key];
     if (cached)
@@ -310,8 +310,8 @@ static NSDictionary *pipeline_for(NSString *key, MTLVertexDescriptor *layout) {
     desc.vertexFunction = vertex;
     desc.fragmentFunction = fragment;
     desc.vertexDescriptor = layout;
-    desc.colorAttachments[0].pixelFormat = output.pixelFormat;
-    desc.depthAttachmentPixelFormat = depth.pixelFormat;
+    desc.colorAttachments[0].pixelFormat = color.pixelFormat;
+    desc.depthAttachmentPixelFormat = preview ? depth.pixelFormat : MTLPixelFormatInvalid;
     desc.label = @"mac32 live indexed draw";
     NSError *error = nil;
     MTLRenderPipelineReflection *reflection = nil;
@@ -356,7 +356,8 @@ static BOOL resources_ready(NSArray<MTLArgument *> *arguments, NSDictionary *buf
     return YES;
 }
 
-static BOOL render_packet(id<MTLCommandBuffer> commands, NSDictionary *packet) {
+static BOOL render_packet(id<MTLCommandBuffer> commands, NSDictionary *packet, id<MTLTexture> destination) {
+    BOOL preview = destination == nil;
     NSDictionary *definition = packet[@"definition"];
     if (!setup(commands.device, definition)) {
         disabled = YES;
@@ -364,14 +365,15 @@ static BOOL render_packet(id<MTLCommandBuffer> commands, NSDictionary *packet) {
     }
     if ([packet[@"first"] unsignedIntValue] && [definition[@"scene.vert.metal"] containsString:@"[[vertex_id]]"])
         return NO;
-    if (!targets(packet))
+    if (preview && !targets(packet))
         return NO;
     NSMutableDictionary *inputs = [NSMutableDictionary dictionary];
     NSMutableDictionary *constants = [NSMutableDictionary dictionary];
     NSMutableDictionary *textures = [NSMutableDictionary dictionary];
     NSMutableDictionary *samplers = [NSMutableDictionary dictionary];
     MTLVertexDescriptor *layout = [MTLVertexDescriptor vertexDescriptor];
-    NSMutableString *key = [NSMutableString string];
+    id<MTLTexture> color = preview ? output : destination;
+    NSMutableString *key = [NSMutableString stringWithFormat:@"%lu/%d/", (unsigned long)color.pixelFormat, preview];
     if (!add_streams(packet, layout, inputs, key))
         return NO;
     if (definition) {
@@ -381,7 +383,7 @@ static BOOL render_packet(id<MTLCommandBuffer> commands, NSDictionary *packet) {
             return NO;
     } else if (!bounds_buffer(packet, inputs))
         return NO;
-    NSDictionary *entry = pipeline_for(key, layout);
+    NSDictionary *entry = pipeline_for(key, layout, color, preview);
     MTLRenderPipelineReflection *reflection = entry[@"reflection"];
     if (!entry || !resources_ready(reflection.vertexArguments, inputs, nil, nil) ||
         !resources_ready(reflection.fragmentArguments, constants, textures, samplers))
@@ -390,19 +392,23 @@ static BOOL render_packet(id<MTLCommandBuffer> commands, NSDictionary *packet) {
     if (!indices)
         return NO;
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
-    pass.colorAttachments[0].texture = output;
-    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].texture = color;
+    // In the game the destination already contains the earlier draws. Preserve uncovered pixels.
+    pass.colorAttachments[0].loadAction = preview ? MTLLoadActionClear : MTLLoadActionLoad;
     pass.colorAttachments[0].clearColor = MTLClearColorMake(0.018, 0.032, 0.055, 1);
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-    pass.depthAttachment.texture = depth;
-    pass.depthAttachment.loadAction = MTLLoadActionClear;
-    pass.depthAttachment.clearDepth = 1;
-    pass.depthAttachment.storeAction = MTLStoreActionDontCare;
+    if (preview) {
+        pass.depthAttachment.texture = depth;
+        pass.depthAttachment.loadAction = MTLLoadActionClear;
+        pass.depthAttachment.clearDepth = 1;
+        pass.depthAttachment.storeAction = MTLStoreActionDontCare;
+    }
     id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
     if (!encoder)
         return NO;
     [encoder setRenderPipelineState:entry[@"state"]];
-    [encoder setDepthStencilState:depth_test];
+    if (preview)
+        [encoder setDepthStencilState:depth_test];
     [encoder setCullMode:MTLCullModeNone];
     [encoder setTriangleFillMode:definition ? MTLTriangleFillModeFill : MTLTriangleFillModeLines];
     for (NSNumber *slot in inputs)
@@ -419,12 +425,20 @@ static BOOL render_packet(id<MTLCommandBuffer> commands, NSDictionary *packet) {
     return YES;
 }
 
+BOOL rt32_encode_color(id<MTLCommandBuffer> commands, NSDictionary *packet, id<MTLTexture> color) {
+    if (!commands || !color || disabled || !packet[@"definition"] ||
+        color.width != [packet[@"width"] unsignedIntegerValue] ||
+        color.height != [packet[@"height"] unsignedIntegerValue])
+        return NO;
+    return render_packet(commands, packet, color);
+}
+
 id<MTLTexture> rt32_live_encode(id<MTLCommandBuffer> commands, unsigned frame) {
     NSDictionary *packet = pending;
     pending = nil;
     if (packet && [packet[@"frame"] unsignedIntValue] == frame) {
         static BOOL reported;
-        if (!render_packet(commands, packet)) {
+        if (!render_packet(commands, packet, nil)) {
             static BOOL warned;
             if (!warned)
                 fprintf(stderr, "[metal-live] skipped unsupported resources or layout at frame %u\n", frame);

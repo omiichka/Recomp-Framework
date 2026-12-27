@@ -178,3 +178,83 @@ dependencies on previously rendered targets with full fidelity.
 The active shader pair is compiled once per device. Up to 32 successful or
 rejected vertex layouts are cached for that pair. The cache is process-local.
 No shader compilation is performed by the ordinary GL path for this preview.
+
+## Stage 5 · Experimental color pass inside the scene
+
+RT32_METAL_PASS is off by default. It takes precedence over the preview inset.
+The three modes below act on glDrawElementsBaseVertex only. An unsupported
+draw stays in GL. F9 suspends routing and requests the ordinary GL stretch.
+Use a binary built after updating the framework, including the regenerated
+GL shim. Keep the public repo free of game captures and generated shaders.
+
+### 1. Find a candidate
+
+Set these variables for one run of the updated game executable. The example
+starts looking at frame 3600 and stops after saving the first candidate that
+passes the state and source filters. A specific draw number can be requested
+with RT32_METAL_DRAW=3600:125. Selection continues on later frames if needed.
+
+```sh
+RT32_METAL_PASS=capture RT32_METAL_DRAW=3600 \
+RT32_METAL_EXPORT="$HOME/Library/Caches/RT32Metal" "$GAME"
+```
+
+Set GAME to the absolute path of the updated executable before using these
+examples. In the log, find the [metal] line ending in geometry.rt32. If no
+candidate matches, there will be no geometry file. Capture leaves all draws
+in GL and includes material data. Eligibility cannot guarantee translation.
+
+From the framework root, use the directory containing geometry.rt32 and
+an unused output folder. The converter requires glslang and SPIRV-Cross.
+
+```sh
+session="/path/to/session"
+python3 mac32/tools/metal_programs.py "$session" "$session/pass-msl" --draw-only
+```
+
+### 2. Compare the same draw
+
+Use the numbered directory printed by the converter. A stage 4 conversion
+containing linked.vert and linked.frag can also be used. Only load trusted
+local files. There is no need to set RT32_METAL_EXPORT again.
+
+```sh
+program="/absolute/path/to/pass-msl/000001-123"
+RT32_PRESENT=metal RT32_METAL_LIVE="$program" RT32_METAL_PASS=compare "$GAME"
+```
+
+The runtime mirrors one eligible draw every 15 frames at most. It copies
+the current GL viewport into a shared BGRA8 IOSurface, draws into that
+surface with Metal, then lets the original GL draw execute as usual.
+The [metal-pass] log reports how many pixels changed relative to the input
+or differ between outputs, how many differ by more than two channel values,
+and the worst absolute RGBA deviation. An empty draw with zero affected pixels
+provides no evidence of agreement. A comparison does not enable replacement.
+
+### 3. Replace one eligible draw per frame
+
+```sh
+RT32_PRESENT=metal RT32_METAL_LIVE="$program" RT32_METAL_PASS=replace "$GAME"
+```
+
+Only this mode can skip the original draw. It requires the exact linked shader
+pair. The original GL framebuffer receives the Metal output by a second blit
+after the Metal command buffer completes. A rejected candidate keeps the GL
+draw. Look for [metal-pass] replaced in the log. The renderer does not detect
+visual mismatches automatically. Remove RT32_METAL_PASS and RT32_METAL_LIVE
+to return to ordinary Metal presentation, or unset RT32_PRESENT as well to
+restore the original path.
+
+### Limits
+
+The supported subset is a single linear 8-bit RGBA color attachment at slot
+zero, one sample, a zero-origin viewport, a full color mask and triangle lists
+with buffer-backed indices. No depth or stencil testing, blending, culling,
+partial scissor, active sample queries, or extra render targets. Uniform blocks
+and compatible 2D textures are subject to the live preview limits. Some shader
+built-ins, samplers and shader translations remain unsupported. The checks
+are conservative and do not establish pixel equivalence. Comparison samples
+the viewport and is intended for targets at least as large as that viewport.
+
+The prototype blocks on both GL and Metal and reads resources back from GL.
+Use it to isolate rendering correctness. It is not a performance optimization.

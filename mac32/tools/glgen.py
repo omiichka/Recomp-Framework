@@ -275,6 +275,8 @@ def shim(guest_name, host_name, return_code, codes, allow_double):
     """I__<guest_name>: reads the guest's arguments, calls host_name and returns its result in eax."""
     arguments, slots = call_arguments(codes, allow_double)
     call = "%s(%s)" % (host_name, ", ".join(arguments))
+    if guest_name == "glDrawElementsBaseVertex":
+        call = "rt32_indexed_draw(c)"
     if return_code == "v":
         body = call + ";"
     else:
@@ -288,7 +290,7 @@ def gen(out):
              '#define GL_DO_NOT_WARN_IF_MULTI_GL_VERSION_HEADERS_INCLUDED', '#include "rt.h"',
              '#include <OpenGL/gl.h>', '#include <OpenGL/glext.h>', '#include <OpenGL/gl3.h>',
              'void *gl_ptr_array(uint32_t g);', 'void *gl_ptr_element(uint32_t g);',
-             'void gl_trace(const char *name);',
+             'void rt32_indexed_draw(CPU *c);', 'void gl_trace(const char *name);',
              'void gl_trace_args(const char *name, CPU *c, int nslots);', 'void gl_enter(CPU *c); void gl_leave(void);',
              '#define P(g) ((g) ? G2H(g) : NULL)', '']
     for line in SPEC.strip().splitlines():

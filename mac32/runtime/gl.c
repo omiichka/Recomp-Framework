@@ -608,21 +608,6 @@ void gl_trace(const char *name) {
 
 // RT32_TRACE_GLARGS=glTexImage2D,glTexParameteri,...: log selected calls with raw argument words
 void gl_trace_args(const char *name, CPU *c, int nslots) {
-    if (name[2] == 'D' && name[3] == 'r' && name[6] == 'E') {
-        static int capture = -1;
-        static int preview;
-        if (capture < 0) {
-            capture = getenv("RT32_METAL_DRAW") && getenv("RT32_METAL_EXPORT");
-            preview = getenv("RT32_METAL_LIVE") != NULL;
-        }
-        if ((capture || preview) && !strcmp(name, "glDrawElementsBaseVertex")) {
-            extern volatile int host_present_count;
-            if (capture)
-                rt32_export_draw(host_present_count + 1, gl_draws_frame, ARG(0), (int)ARG(1), ARG(2), ARG(3), (int)ARG(4));
-            if (preview)
-                rt32_live_draw(host_present_count + 1, gl_draws_frame, ARG(0), (int)ARG(1), ARG(2), ARG(3), (int)ARG(4));
-        }
-    }
     if (gl_lean > 0)
         return;
     static const char *selected = (const char *)-1;
@@ -655,6 +640,41 @@ void *gl_ptr_element(uint32_t g) {
     GLint bound_buffer = 0;
     glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &bound_buffer);
     return bound_buffer ? (void *)(uintptr_t)g : (g ? G2H(g) : NULL);
+}
+
+// The generated shim owns gl_enter/gl_leave. Keep all reads of the current context inside that pair.
+void rt32_indexed_draw(CPU *c) {
+    extern volatile int host_present_count;
+    static int configured;
+    static int capture;
+    static int preview;
+    static int route;
+    if (!configured) {
+        capture = getenv("RT32_METAL_DRAW") && getenv("RT32_METAL_EXPORT");
+        preview = getenv("RT32_METAL_LIVE") != NULL;
+        route = getenv("RT32_METAL_PASS") != NULL;
+        configured = 1;
+    }
+    GLenum mode = ARG(0);
+    GLsizei count = (GLsizei)ARG(1);
+    GLenum type = ARG(2);
+    GLuint offset = ARG(3);
+    GLint base = (GLint)ARG(4);
+    unsigned frame = host_present_count + 1;
+    unsigned draw = gl_draws_frame;
+    int action = RT32_GL_DRAW;
+    if (route)
+        action = rt32_route_draw(frame, draw, mode, count, type, offset, base);
+    else {
+        if (capture)
+            rt32_export_draw(frame, draw, mode, count, type, offset, base);
+        if (preview)
+            rt32_live_draw(frame, draw, mode, count, type, offset, base);
+    }
+    if (action != RT32_REPLACED_DRAW)
+        glDrawElementsBaseVertex(mode, count, type, gl_ptr_element(offset), base);
+    if (action == RT32_COMPARE_DRAW)
+        rt32_compare_after_draw(frame, draw);
 }
 
 // glGetString: host strings live outside guest memory; copy each into a guest buffer once

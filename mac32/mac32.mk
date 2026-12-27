@@ -81,7 +81,7 @@ $(BUILD)/m32/bink.o: CFLAGS += $(FFMPEG_CFLAGS)
 $(BUILD)/m32/metal_present.o $(BUILD)/m32/metal_export.o $(BUILD)/m32/metal_live.o: $(BUILD)/m32/%.o: $(M32)/runtime/%.m $(M32_RT_HDR)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -fobjc-arc -c $< -o $@
-$(BUILD)/m32/host.o: $(M32)/runtime/host.m $(M32_RT_HDR) $(M32)/runtime/metal_bridge.inc
+$(BUILD)/m32/host.o: $(M32)/runtime/host.m $(M32_RT_HDR) $(M32)/runtime/metal_bridge.inc $(M32)/runtime/metal_pass.inc
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -fobjc-arc -c $< -o $@
 # game controllers (GameController framework)

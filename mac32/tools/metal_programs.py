@@ -94,6 +94,8 @@ def main():
     (args.output / "report.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
     translated = sum(entry["translated"] for entry in results)
     print(f"{translated}/{len(results)} programs translated to Metal source")
+    if args.draw_only and translated:
+        print("RT32_METAL_LIVE directory:", (args.output / captures[0].stem).resolve())
     return int(translated != len(results))
 
 

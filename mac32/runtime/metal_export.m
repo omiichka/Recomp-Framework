@@ -76,10 +76,37 @@ static NSArray *program_inputs(GLuint program, BOOL attributes) {
 static NSMutableDictionary<NSNumber *, NSString *> *program_files;
 static NSString *session;
 
+static BOOL pass_sources_ready(NSString *vert, NSString *frag) {
+    return vert.length && frag.length && ![frag containsString:@"gl_FragCoord"] &&
+           ![frag containsString:@"gl_FragDepth"] && ![frag containsString:@"gl_FrontFacing"] &&
+           ![frag containsString:@"gl_Sample"] && ![frag containsString:@"dFdy"] &&
+           ![vert containsString:@"gl_ClipDistance"];
+}
+
+static NSMutableSet *pass_candidates;
+static void remember_candidate(GLuint program, NSArray *stages) {
+    if (stages.count != 2)
+        return;
+    NSString *vert = nil;
+    NSString *frag = nil;
+    for (NSDictionary *stage in stages) {
+        if ([stage[@"type"] intValue] == GL_VERTEX_SHADER)
+            vert = stage[@"source"];
+        if ([stage[@"type"] intValue] == GL_FRAGMENT_SHADER)
+            frag = stage[@"source"];
+    }
+    if (pass_sources_ready(vert, frag)) {
+        if (!pass_candidates)
+            pass_candidates = [NSMutableSet set];
+        [pass_candidates addObject:@(program)];
+    }
+}
+
 void rt32_export_program(unsigned int program, const char *directory) {
     @autoreleasepool {
         static unsigned sequence;
         [program_files removeObjectForKey:@(program)];
+        [pass_candidates removeObject:@(program)];
         static BOOL disabled;
         if (disabled)
             return;
@@ -109,6 +136,9 @@ void rt32_export_program(unsigned int program, const char *directory) {
             return;
         }
         program_files[@(program)] = file.stringByDeletingPathExtension;
+        const char *route = getenv("RT32_METAL_PASS");
+        if (route && !strcmp(route, "capture"))
+            remember_candidate(program, stages);
     }
 }
 
@@ -410,6 +440,9 @@ static NSDictionary *capture_material(GLuint program, NSSet *wanted) {
     return @{@"images": images, @"samples": samples};
 }
 
+static BOOL pass_capture;
+static BOOL pass_captured;
+
 void rt32_export_draw(unsigned frame, unsigned draw, unsigned mode, int count, unsigned index_type,
                       unsigned offset, int base_vertex) {
     static unsigned selected_frame;
@@ -422,8 +455,9 @@ void rt32_export_draw(unsigned frame, unsigned draw, unsigned mode, int count, u
         if (!spec || sscanf(spec, "%u:%u", &selected_frame, &selected_draw) < 1 || !selected_frame)
             finished = YES;
     }
-    if (finished || frame != selected_frame || (selected_draw && draw != selected_draw) ||
-        mode != GL_TRIANGLES || (!selected_draw && count < 96))
+    if (finished || (pass_capture ? frame < selected_frame : frame != selected_frame) ||
+        (selected_draw && draw != selected_draw) ||
+        mode != GL_TRIANGLES || (!pass_capture && !selected_draw && count < 96))
         return;
     @autoreleasepool {
         GLint program = 0;
@@ -440,15 +474,17 @@ void rt32_export_draw(unsigned frame, unsigned draw, unsigned mode, int count, u
         record[@"frame"] = @(frame);
         record[@"draw"] = @(draw);
         const char *material = getenv("RT32_METAL_MATERIAL");
-        if (material && !strcmp(material, "1"))
+        if (pass_capture || (material && !strcmp(material, "1")))
             record[@"material"] = capture_material(program, nil);
         NSError *error = nil;
         NSData *json = [NSJSONSerialization dataWithJSONObject:record options:0 error:&error];
         NSString *file = [session stringByAppendingPathComponent:@"geometry.rt32"];
         if (![json writeToFile:file options:NSDataWritingAtomic error:&error])
             NSLog(@"[metal] cannot save draw: %@", error);
-        else
+        else {
+            pass_captured = pass_capture;
             fprintf(stderr, "[metal] frame %u draw %u: %s\n", frame, draw, file.fileSystemRepresentation);
+        }
     }
 }
 
@@ -560,6 +596,8 @@ static NSDictionary *live_snapshot(GLuint program, int count, GLenum type, GLuin
         GLuint location = index.unsignedIntValue;
         if (!vertex_parameter(location, GL_VERTEX_ATTRIB_ARRAY_ENABLED))
             return nil;
+        if (getenv("RT32_METAL_PASS") && vertex_parameter(location, GL_VERTEX_ATTRIB_ARRAY_DIVISOR))
+            return nil;
         if (live_wire && (vertex_parameter(location, GL_VERTEX_ATTRIB_ARRAY_TYPE) != GL_FLOAT ||
                           vertex_parameter(location, GL_VERTEX_ATTRIB_ARRAY_SIZE) < 3))
             return nil;
@@ -621,5 +659,117 @@ void rt32_live_draw(unsigned frame, unsigned draw, unsigned mode, int count,
         packet[@"frame"] = @(frame);
         packet[@"interval"] = @(live_interval);
         rt32_live_submit(packet);
+    }
+}
+
+// Stage 5. Capture can run without a previously converted program. Compare and replace both require
+// the exact linked shader pair and never promote a diagnostic wireframe to a guest draw.
+static BOOL pass_supported_inputs(GLuint program) {
+    for (NSDictionary *uniform in program_inputs(program, NO)) {
+        if (uniform[@"block"] || [uniform[@"location"] intValue] < 0)
+            continue;
+        if ([uniform[@"type"] intValue] != GL_SAMPLER_2D || [uniform[@"size"] intValue] != 1)
+            return NO;
+    }
+    return YES;
+}
+
+static BOOL pass_program_ready(GLuint program) {
+    if (!live_programs[@(program)] || !live_definition || live_wire || rt32_live_disabled())
+        return NO;
+    return pass_sources_ready(live_definition[@"linked.vert"], live_definition[@"linked.frag"]);
+}
+
+static BOOL pass_packet_ready(NSDictionary *packet) {
+    if (!packet)
+        return NO;
+    NSArray *textures = live_definition[@"frag"][@"textures"];
+    for (NSDictionary *texture in textures) {
+        if (!packet[@"material"][@"samples"][texture[@"name"]])
+            return NO;
+    }
+    return YES;
+}
+
+int rt32_route_draw(unsigned frame, unsigned draw, unsigned mode, int count,
+                    unsigned type, unsigned offset, int base) {
+    static BOOL configured;
+    static BOOL compare;
+    static BOOL replace;
+    static unsigned next;
+    static unsigned accepted;
+    static unsigned fallback;
+    static unsigned matched;
+    static unsigned start = 1;
+    static unsigned number;
+    extern volatile int host_mfx_off;
+    if (!configured) {
+        configured = YES;
+        const char *route = getenv("RT32_METAL_PASS");
+        if (!route)
+            return RT32_GL_DRAW;
+        pass_capture = !strcmp(route, "capture");
+        compare = !strcmp(route, "compare");
+        replace = !strcmp(route, "replace");
+        if (pass_capture) {
+            const char *spec = getenv("RT32_METAL_DRAW");
+            if (!spec || !getenv("RT32_METAL_EXPORT") || sscanf(spec, "%u:%u", &start, &number) < 1 || !start) {
+                fprintf(stderr, "[metal-pass] capture needs RT32_METAL_DRAW and RT32_METAL_EXPORT\n");
+                pass_capture = NO;
+            }
+        } else if ((compare || replace) && (!live_enabled || live_wire)) {
+            fprintf(stderr, "[metal-pass] use RT32_PRESENT=metal and a converted folder for RT32_METAL_LIVE\n");
+            compare = NO;
+            replace = NO;
+        }
+        if (pass_capture || compare || replace)
+            fprintf(stderr, "[metal-pass] %s enabled for eligible indexed triangle lists\n", route);
+    }
+    if ((!pass_capture && !compare && !replace) || pass_captured || host_mfx_off || frame < start ||
+        frame < next || mode != GL_TRIANGLES || count < 3 || count > 393216 || count % 3 ||
+        (pass_capture ? (number && draw != number) : (live_number && draw != live_number)))
+        return RT32_GL_DRAW;
+
+    @autoreleasepool {
+        GLint program = 0;
+        glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+        if (!program)
+            return RT32_GL_DRAW;
+        if (pass_capture) {
+            if (![pass_candidates containsObject:@(program)])
+                return RT32_GL_DRAW;
+        } else if (!pass_program_ready(program))
+            return RT32_GL_DRAW;
+        matched++;
+        if (!rt32_pass_eligible() || !pass_supported_inputs(program)) {
+            if (matched == 1 || matched % 2000 == 0)
+                fprintf(stderr, "[metal-pass] frame %u draw %u: incompatible state or uniforms, keeping GL\n", frame, draw);
+            return RT32_GL_DRAW;
+        }
+        if (pass_capture) {
+            rt32_export_draw(frame, draw, mode, count, type, offset, base);
+            return RT32_GL_DRAW;
+        }
+
+        // A failed attempt also consumes the budget. Never read every vertex buffer in a busy frame.
+        next = frame + (compare ? live_interval : 1);
+        GLint previous = 0;
+        glGetIntegerv(GL_COPY_READ_BUFFER, &previous);
+        NSDictionary *packet = live_snapshot(program, count, type, offset, base);
+        glBindBuffer(GL_COPY_READ_BUFFER, (GLuint)previous);
+        int action = RT32_GL_DRAW;
+        if (pass_packet_ready(packet))
+            action = rt32_pass_bridge(packet, compare);
+        if (action == RT32_GL_DRAW) {
+            fallback++;
+            if (fallback == 1 || fallback % 120 == 0)
+                fprintf(stderr, "[metal-pass] %u fallbacks, frame %u draw %u program %d\n", fallback, frame, draw, program);
+        } else {
+            accepted++;
+            if (accepted == 1 || accepted % 120 == 0)
+                fprintf(stderr, "[metal-pass] %s frame %u draw %u program %d (%u accepted, %u fallbacks)\n",
+                        compare ? "mirrored" : "replaced", frame, draw, program, accepted, fallback);
+        }
+        return action;
     }
 }

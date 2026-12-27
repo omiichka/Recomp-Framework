@@ -1,0 +1,225 @@
+// One reversible transfer per selected draw. The guest color target is only modified by the last blit.
+// Separate storage keeps comparison results independent of the presenter's in-flight IOSurfaces.
+static GLuint pass_fb;
+static GLuint pass_gl_color;
+static id<MTLTexture> pass_color;
+static id<MTLCommandQueue> pass_queue;
+static CGLContextObj pass_context;
+static NSData *pass_before;
+static GLuint pass_original;
+
+static GLint pass_value(GLenum key) {
+    GLint value = 0;
+    glGetIntegerv(key, &value);
+    return value;
+}
+
+static GLint pass_attachment(GLenum key) {
+    GLint value = 0;
+    glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, key, &value);
+    return value;
+}
+
+int rt32_pass_eligible(void) {
+    extern volatile int gl_samples_active;
+    if (gl_samples_active || !pass_value(GL_DRAW_FRAMEBUFFER_BINDING) ||
+        pass_value(GL_DRAW_BUFFER0) != GL_COLOR_ATTACHMENT0 || pass_value(GL_SAMPLE_BUFFERS))
+        return 0;
+    if (glIsEnabled(GL_DEPTH_TEST) || glIsEnabled(GL_STENCIL_TEST) || glIsEnabled(GL_BLEND) ||
+        glIsEnabled(GL_CULL_FACE) || glIsEnabled(GL_COLOR_LOGIC_OP) || glIsEnabled(GL_RASTERIZER_DISCARD) ||
+        glIsEnabled(GL_DEPTH_CLAMP) || glIsEnabled(GL_POLYGON_OFFSET_FILL) || glIsEnabled(GL_PRIMITIVE_RESTART))
+        return 0;
+    GLint query = 0;
+    glGetQueryiv(GL_SAMPLES_PASSED, GL_CURRENT_QUERY, &query);
+    if (query)
+        return 0;
+    glGetQueryiv(GL_PRIMITIVES_GENERATED, GL_CURRENT_QUERY, &query);
+    if (query)
+        return 0;
+    GLint major = pass_value(GL_MAJOR_VERSION);
+    GLint minor = pass_value(GL_MINOR_VERSION);
+    if (major > 3 || (major == 3 && minor >= 3)) {
+        glGetQueryiv(GL_ANY_SAMPLES_PASSED, GL_CURRENT_QUERY, &query);
+        if (query)
+            return 0;
+    }
+    GLint viewport[4];
+    glGetIntegerv(GL_VIEWPORT, viewport);
+    if (viewport[0] || viewport[1] || viewport[2] <= 0 || viewport[3] <= 0 ||
+        viewport[2] > 4096 || viewport[3] > 4096 || (uint64_t)viewport[2] * viewport[3] > 8388608)
+        return 0;
+    if (glIsEnabled(GL_SCISSOR_TEST)) {
+        GLint box[4];
+        glGetIntegerv(GL_SCISSOR_BOX, box);
+        if (box[0] || box[1] || box[2] < viewport[2] || box[3] < viewport[3])
+            return 0;
+    }
+    GLint polygon[2] = { 0, GL_FILL };
+    glGetIntegerv(GL_POLYGON_MODE, polygon);
+    if (polygon[0] != GL_FILL || polygon[1] != GL_FILL)
+        return 0;
+    GLboolean mask[4];
+    glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+    if (!mask[0] || !mask[1] || !mask[2] || !mask[3])
+        return 0;
+    GLint count = pass_value(GL_MAX_DRAW_BUFFERS);
+    for (GLint i = 1; i < count; i++)
+        if (pass_value(GL_DRAW_BUFFER0 + i) != GL_NONE)
+            return 0;
+    GLint planes = pass_value(GL_MAX_CLIP_DISTANCES);
+    for (GLint i = 0; i < planes; i++)
+        if (glIsEnabled(GL_CLIP_DISTANCE0 + i))
+            return 0;
+    if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        return 0;
+    return pass_attachment(GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING) == GL_LINEAR &&
+           pass_attachment(GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE) == GL_UNSIGNED_NORMALIZED &&
+           pass_attachment(GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE) == 8 &&
+           pass_attachment(GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE) == 8 &&
+           pass_attachment(GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE) == 8 &&
+           pass_attachment(GL_FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE) == 8;
+}
+
+static BOOL pass_storage(int width, int height) {
+    if (!mfx_device || !CGLGetCurrentContext())
+        return NO;
+    if (pass_context && pass_context != CGLGetCurrentContext())
+        return NO;
+    if (!pass_queue)
+        pass_queue = [mfx_device newCommandQueue];
+    if (!pass_queue)
+        return NO;
+    if (pass_color.width == width && pass_color.height == height)
+        return YES;
+    IOSurfaceRef surface = mfx_surface(width, height);
+    if (!surface)
+        return NO;
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:width height:height mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> texture = [mfx_device newTextureWithDescriptor:desc iosurface:surface plane:0];
+    GLuint fb = 0;
+    GLuint color = 0;
+    GLint saved_texture = pass_value(GL_TEXTURE_BINDING_RECTANGLE);
+    GLint saved_draw = pass_value(GL_DRAW_FRAMEBUFFER_BINDING);
+    BOOL attached = texture && mfx_gl_attach(surface, width, height, &color, &fb);
+    glBindTexture(GL_TEXTURE_RECTANGLE, (GLuint)saved_texture);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)saved_draw);
+    CFRelease(surface);
+    if (!attached) {
+        glDeleteFramebuffers(1, &fb);
+        glDeleteTextures(1, &color);
+        return NO;
+    }
+    glDeleteFramebuffers(1, &pass_fb);
+    glDeleteTextures(1, &pass_gl_color);
+    pass_context = CGLGetCurrentContext();
+    pass_color = texture;
+    pass_gl_color = color;
+    pass_fb = fb;
+    return YES;
+}
+
+// Comparison is deliberately synchronous and bounded to a single draw. Both GL images use bottom-up rows.
+static NSData *pass_pixels(GLuint framebuffer, int w, int h) {
+    GLint previous = pass_value(GL_READ_FRAMEBUFFER_BINDING);
+    GLint pbo = pass_value(GL_PIXEL_PACK_BUFFER_BINDING);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
+    GLint read_buffer = pass_value(GL_READ_BUFFER);
+    glReadBuffer(GL_COLOR_ATTACHMENT0);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    const GLenum keys[] = { GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH, GL_PACK_SKIP_ROWS, GL_PACK_SKIP_PIXELS };
+    GLint saved[4];
+    for (int i = 0; i < 4; i++) {
+        saved[i] = pass_value(keys[i]);
+        glPixelStorei(keys[i], i ? 0 : 1);
+    }
+    NSMutableData *bytes = [NSMutableData dataWithLength:(NSUInteger)w * h * 4];
+    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, bytes.mutableBytes);
+    for (int i = 0; i < 4; i++)
+        glPixelStorei(keys[i], saved[i]);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)pbo);
+    glReadBuffer((GLenum)read_buffer);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)previous);
+    return glGetError() == GL_NO_ERROR ? bytes : nil;
+}
+
+static BOOL pass_copy(GLuint source, GLuint destination, int w, int h) {
+    GLuint read = (GLuint)pass_value(GL_READ_FRAMEBUFFER_BINDING);
+    GLuint draw = (GLuint)pass_value(GL_DRAW_FRAMEBUFFER_BINDING);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, source);
+    GLint selection = pass_value(GL_READ_BUFFER);
+    glReadBuffer(GL_COLOR_ATTACHMENT0);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, destination);
+    // Convert top-down Metal rows to GL orientation and vice versa.
+    BOOL ready = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
+                 glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
+                 glGetError() == GL_NO_ERROR;
+    if (ready)
+        glBlitFramebuffer(0, 0, w, h, 0, h, w, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glReadBuffer((GLenum)selection);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, read);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
+    return ready && glGetError() == GL_NO_ERROR;
+}
+
+int rt32_pass_bridge(NSDictionary *packet, BOOL compare) {
+    int w = [packet[@"width"] intValue];
+    int h = [packet[@"height"] intValue];
+    GLuint original = (GLuint)pass_value(GL_DRAW_FRAMEBUFFER_BINDING);
+    if (!pass_storage(w, h) || !pass_copy(original, pass_fb, w, h))
+        return RT32_GL_DRAW;
+    // The two APIs share storage but have no common fence. Never submit the dependent GPU work early.
+    glFinish();
+    id<MTLCommandBuffer> commands = [pass_queue commandBuffer];
+    if (!rt32_encode_color(commands, packet, pass_color))
+        return RT32_GL_DRAW;
+    [commands commit];
+    [commands waitUntilCompleted];
+    if (commands.status != MTLCommandBufferStatusCompleted)
+        return RT32_GL_DRAW;
+    if (compare) {
+        pass_original = original;
+        pass_before = pass_pixels(original, w, h);
+        return pass_before ? RT32_COMPARE_DRAW : RT32_GL_DRAW;
+    }
+    return pass_copy(pass_fb, original, w, h) ? RT32_REPLACED_DRAW : RT32_GL_DRAW;
+}
+
+void rt32_compare_after_draw(unsigned frame, unsigned draw) {
+    @autoreleasepool {
+        NSData *before = pass_before;
+        pass_before = nil;
+        int w = (int)pass_color.width;
+        int h = (int)pass_color.height;
+        NSData *gl = pass_pixels(pass_original, w, h);
+        NSData *metal = pass_pixels(pass_fb, w, h);
+        if (!before || !gl || !metal) {
+            fprintf(stderr, "[metal-pass] readback failed at frame %u draw %u\n", frame, draw);
+            return;
+        }
+        const uint8_t *initial = before.bytes;
+        const uint8_t *reference = gl.bytes;
+        const uint8_t *candidate = metal.bytes;
+        unsigned affected = 0;
+        unsigned different = 0;
+        unsigned worst = 0;
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                int i = 4 * (y * w + x);
+                int j = 4 * ((h - 1 - y) * w + x);
+                unsigned error = 0;
+                for (int k = 0; k < 4; k++)
+                    error = MAX(error, (unsigned)abs(reference[i + k] - candidate[j + k]));
+                if (error || memcmp(reference + i, initial + i, 4))
+                    affected++;
+                if (error > 2)
+                    different++;
+                worst = MAX(worst, error);
+            }
+        }
+        fprintf(stderr, "[metal-pass] frame %u draw %u: %u affected pixels, %u differ by >2/255, max %u/255\n",
+                frame, draw, affected, different, worst);
+    }
+}

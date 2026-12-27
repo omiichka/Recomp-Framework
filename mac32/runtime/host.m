@@ -30,6 +30,7 @@
 #include "host/mouse.h"
 #include "game32.h"
 #import "metal_present.h"
+#import "metal_live.h"
 
 void steam_set_app_id(uint32_t id);
 // gl.c: engine viewport -> drawable mapping
@@ -320,6 +321,7 @@ static int mfx_gl_attach(IOSurfaceRef surface, int width, int height, GLuint *te
 }
 static int metal_requested;
 #include "metal_bridge.inc"
+#include "metal_pass.inc"
 
 // (Re)build everything for one input size -> output size pair. A MetalFX scaler is fixed to its sizes, so this runs
 // again whenever the game's resolution or the window size changes (e.g. entering/leaving fullscreen).
