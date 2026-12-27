@@ -29,6 +29,7 @@
 #include "host/dialog.h"
 #include "host/mouse.h"
 #include "game32.h"
+#import "metal_present.h"
 
 void steam_set_app_id(uint32_t id);
 // gl.c: engine viewport -> drawable mapping
@@ -317,6 +318,9 @@ static int mfx_gl_attach(IOSurfaceRef surface, int width, int height, GLuint *te
     }
     return 1;
 }
+static int metal_requested;
+#include "metal_bridge.inc"
+
 // (Re)build everything for one input size -> output size pair. A MetalFX scaler is fixed to its sizes, so this runs
 // again whenever the game's resolution or the window size changes (e.g. entering/leaving fullscreen).
 // Colour mode "perceptual" = the input is an ordinary gamma-encoded picture, which is what the game's final frame is.
@@ -575,7 +579,9 @@ int host_mfx_blit(int sx0, int sy0, int sx1, int sy1, int dx0, int dy0, int dx1,
 //   framebufferOnly = NO   we copy into the drawable with a blit, which needs it to be an ordinary texture
 //   colorspace = nil       no colour management, the same as the GL view, so both paths show identical colours
 static void mfx_make_view(NSView *parent) {   // main thread, at window creation
-    if (!rt32_game.metalfx || getenv("RT32_NO_METALFX"))
+    const char *mode = getenv("RT32_PRESENT");
+    metal_requested = rt32_game.metalfx && mode && strcmp(mode, "metal") == 0;
+    if (!rt32_game.metalfx || (!metal_requested && getenv("RT32_NO_METALFX")))
         return;
     mfx_device = MTLCreateSystemDefaultDevice();
     if (!mfx_device)
@@ -1127,6 +1133,10 @@ static void hud_update(void) {
                                                        back_width, back_height, host_mfx_us / 1000.0]
                           : [NSString stringWithFormat:@"%dx%d -> %dx%d stretch", engine_width, engine_height,
                                                        back_width, back_height];
+    uint64_t extent = metal_extent;
+    if (extent)
+        resolution = [NSString stringWithFormat:@"%dx%d -> %ux%u GL + Metal", engine_width, engine_height,
+                                                (unsigned)(extent >> 32), (unsigned)extent];
     hud_label.stringValue = [NSString
         stringWithFormat:
             @" %3.0f fps   %.1f ms   worst %.0f ms   GPU %.1f ms \n %@ \n memory %.1f GB   game heap %u / 3328 MB ",
@@ -1537,7 +1547,7 @@ static void confine_pointer(NSWindow *window) {
     }
     if ([event keyCode] == 101 && rt32_game.metalfx) {
         host_mfx_off = !host_mfx_off;
-        fprintf(stderr, "[mfx] F9: switched to %s at present #%d\n", host_mfx_off ? "PLAIN STRETCH" : "METALFX",
+        fprintf(stderr, "[mfx] F9: switched to %s at present #%d\n", host_mfx_off ? "PLAIN STRETCH" : (metal_requested ? "METAL" : "METALFX"),
                 host_present_count);
         return;
     }

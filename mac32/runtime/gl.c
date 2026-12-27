@@ -7,6 +7,7 @@
 #include "rt.h"
 #include "tables.h"
 #include "game32.h"
+#include "metal_present.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1516,6 +1517,14 @@ void I__glBlitFramebuffer(CPU *c) {
         sx1 = MAPX(sx1);
         sy1 = MAPY(sy1);
     }
+    // A native presentation pass can scale up, scale down or present one-to-one.
+    if (draw_framebuffer == 0 && read_framebuffer != 0 && mask == GL_COLOR_BUFFER_BIT) {
+        extern int host_metal_blit(int, int, int, int, int, int, int, int, int);
+        if (host_metal_blit(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, filter == GL_LINEAR)) {
+            gl_leave();
+            return;
+        }
+    }
     // the final image going to a larger window is upscaled with MetalFX (host.m) when possible. All four conditions
     // together mean "this is the game presenting its finished frame, and it needs enlarging":
     //   draw_framebuffer == 0   the destination is the window
@@ -2083,6 +2092,9 @@ static void glLinkProgram_impl(CPU *c) {
         fprintf(stderr, "\n");
     }
     if (ok) {
+        const char *capture = getenv("RT32_METAL_EXPORT");
+        if (capture && *capture)
+            rt32_export_program(program, capture);
         programs_linked++;
         return;
     }
