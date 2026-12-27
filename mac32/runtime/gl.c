@@ -8,6 +8,7 @@
 #include "tables.h"
 #include "game32.h"
 #include "metal_present.h"
+#include "metal_live.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -609,11 +610,17 @@ void gl_trace(const char *name) {
 void gl_trace_args(const char *name, CPU *c, int nslots) {
     if (name[2] == 'D' && name[3] == 'r' && name[6] == 'E') {
         static int capture = -1;
-        if (capture < 0)
+        static int preview;
+        if (capture < 0) {
             capture = getenv("RT32_METAL_DRAW") && getenv("RT32_METAL_EXPORT");
-        if (capture && !strcmp(name, "glDrawElementsBaseVertex")) {
+            preview = getenv("RT32_METAL_LIVE") != NULL;
+        }
+        if ((capture || preview) && !strcmp(name, "glDrawElementsBaseVertex")) {
             extern volatile int host_present_count;
-            rt32_export_draw(host_present_count + 1, gl_draws_frame, ARG(0), (int)ARG(1), ARG(2), ARG(3), (int)ARG(4));
+            if (capture)
+                rt32_export_draw(host_present_count + 1, gl_draws_frame, ARG(0), (int)ARG(1), ARG(2), ARG(3), (int)ARG(4));
+            if (preview)
+                rt32_live_draw(host_present_count + 1, gl_draws_frame, ARG(0), (int)ARG(1), ARG(2), ARG(3), (int)ARG(4));
         }
     }
     if (gl_lean > 0)
@@ -2091,6 +2098,8 @@ static void glLinkProgram_impl(CPU *c) {
     glLinkProgram(program);
     GLint ok = 0;
     glGetProgramiv(program, GL_LINK_STATUS, &ok);
+    if (getenv("RT32_METAL_LIVE"))
+        rt32_live_link(program, ok);
     if (getenv("RT32_DUMP_SHADERS")) {   // debug: which shader sources make up each program
         GLuint shaders[4] = { 0 };
         GLsizei count = 0;

@@ -112,3 +112,69 @@ state. It excludes cube maps, multisampling, shadow samplers, sampler arrays,
 integer textures, vertex textures, custom LOD/anisotropy, loose numeric uniforms
 and multiple render targets. Missing captured resources can prevent material
 replay. Geometry-only replay remains available with the same capture.
+
+## Stage 4 · Live indexed preview
+
+This experimental mode mirrors a single eligible draw into a small Metal
+target in the lower-right corner of the current image. The original OpenGL
+scene still runs. Metal renders the inset and composites it on the presenter's
+command buffer. No separate replay process, shader converter or disk capture
+is needed for wireframe mode.
+
+Use an executable built with stage 4. From the game project root, a bundled
+build can be launched as follows. Adjust the executable path to your copy.
+
+```sh
+RT32_PRESENT=metal RT32_METAL_LIVE=mesh RT32_HUD=1 \
+  "build/BioShockInfiniteRecomp.app/Contents/MacOS/BioShock3"
+```
+
+The presenter must be enabled. F9 switches back to the original GL stretch.
+Leave both variables unset for the usual presentation path. In gameplay,
+look for a cyan wireframe in the lower right. The log prefix is [metal-live].
+Frames without a compatible draw, including video playback, may have no inset.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| RT32_METAL_LIVE | unset | mesh or the absolute path to one converted program folder |
+| RT32_METAL_INTERVAL | 15 | Minimum gap between readbacks in frames, range 1 to 600 |
+| RT32_METAL_INDEX | 0 | Specific one-based draw within a frame, or zero to select automatically |
+| RT32_METAL_POSITION | 0 | GL location of a float3 or float4 position stream in mesh mode |
+
+The position stream is interpreted in object space and fitted to the inset.
+Select a different position location if the mesh is distorted. Automatic mesh
+selection skips draws smaller than 96 indices. The inset expires after one
+interval without a replacement. A low interval can cause significant stalls
+because bound GL buffers must be read back. This is a diagnostic mode.
+
+### Matching a translated material
+
+Use your own stage 3 or newer session. Run the **stage 4** converter from the
+framework root with a new output directory. It now stores the two original
+shader strings next to the generated MSL. A previously exported session can
+be reused without launching the game to capture the same program again.
+
+```sh
+session="/absolute/path/to/session"
+python3 mac32/tools/metal_programs.py "$session" "$session/live-msl" --draw-only
+```
+
+Set RT32_METAL_LIVE to the absolute path of the numbered program directory
+**inside** live-msl containing bindings.json, linked.vert, linked.frag and
+both .metal files. Keep RT32_PRESENT=metal. Use only a trusted local conversion.
+The loader matches the exact two shader sources on each successful GL link.
+A new GL program ID or an unrelated draw number cannot select the wrong pair.
+
+When a matching draw appears, live mode reads its current streams, blocks,
+images and samplers in memory. It does not use textures from a previous run.
+The preview uses a cleared private color and depth target, less-equal depth,
+no culling and no blending. Its longest side is 512 pixels. It supports the
+stage 3 single-output material subset with 4-byte aligned packed strides,
+up to 131072 vertices, 393216 indices, 8 MiB of packed streams and 16 MiB of
+decoded 2D textures. It skips missing resources and unsupported layouts.
+It cannot reproduce the original scene's visibility, lighting history, or
+dependencies on previously rendered targets with full fidelity.
+
+The active shader pair is compiled once per device. Up to 32 successful or
+rejected vertex layouts are cached for that pair. The cache is process-local.
+No shader compilation is performed by the ordinary GL path for this preview.

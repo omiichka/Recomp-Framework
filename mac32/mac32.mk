@@ -57,7 +57,7 @@ ifeq ($(FFMPEG),1)
 FFMPEG_CFLAGS := $(shell pkg-config --cflags libavcodec libavformat libavutil) -DHAVE_FFMPEG
 FFMPEG_LIBS   := $(shell pkg-config --libs libavcodec libavformat libavutil)
 endif
-RT_OBJ  = $(patsubst %.c,$(BUILD)/m32/%.o,$(M32_RT)) $(BUILD)/m32/host.o $(BUILD)/m32/metal_present.o $(BUILD)/m32/metal_export.o $(BUILD)/m32/pad.o $(BUILD)/gl_gen.o
+RT_OBJ  = $(patsubst %.c,$(BUILD)/m32/%.o,$(M32_RT)) $(BUILD)/m32/host.o $(BUILD)/m32/metal_present.o $(BUILD)/m32/metal_export.o $(BUILD)/m32/metal_live.o $(BUILD)/m32/pad.o $(BUILD)/gl_gen.o
 # with HOST_OS=sdl3: mac32's window is its own (runtime/host.m, AppKit), and SDL's mouse capture and dialogs need
 # SDL's windows and event loop
 HOST_KEEP_NATIVE = mouse dialog
@@ -78,7 +78,7 @@ $(BUILD)/m32/%.o: $(M32)/runtime/%.c $(M32_RT_HDR)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 $(BUILD)/m32/bink.o: CFLAGS += $(FFMPEG_CFLAGS)
-$(BUILD)/m32/metal_present.o $(BUILD)/m32/metal_export.o: $(BUILD)/m32/%.o: $(M32)/runtime/%.m $(M32_RT_HDR)
+$(BUILD)/m32/metal_present.o $(BUILD)/m32/metal_export.o $(BUILD)/m32/metal_live.o: $(BUILD)/m32/%.o: $(M32)/runtime/%.m $(M32_RT_HDR)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -fobjc-arc -c $< -o $@
 $(BUILD)/m32/host.o: $(M32)/runtime/host.m $(M32_RT_HDR) $(M32)/runtime/metal_bridge.inc

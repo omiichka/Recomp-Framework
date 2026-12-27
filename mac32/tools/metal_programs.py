@@ -43,8 +43,10 @@ def translate(path, output, glslang, cross):
             raise ValueError("Expected one vertex and one fragment shader")
         with tempfile.TemporaryDirectory(dir=output) as temp:
             folder = Path(temp)
+            # Match linked programs by their original pair. GL object handles change across launches.
             for stage in stages:
                 suffix = STAGES[stage["type"]]
+                (folder / f"linked.{suffix}").write_bytes(stage["source"].encode("utf-8"))
                 (folder / f"scene.{suffix}").write_text(shader_source(stage["source"]), encoding="utf-8")
             # Link both stages together so automatic varying locations are assigned as a pair.
             run([glslang, "-G", "-l", "--auto-map-bindings", "--auto-map-locations",

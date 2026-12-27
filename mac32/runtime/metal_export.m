@@ -1,7 +1,9 @@
 #define GL_SILENCE_DEPRECATION
 #import <Foundation/Foundation.h>
+#import <dispatch/dispatch.h>
 #import <OpenGL/gl3.h>
 #import "metal_present.h"
+#import "metal_live.h"
 
 // Capture at link time. Shader names can be recycled, and glShaderSource may have been rewritten by the runtime.
 static NSArray *linked_stages(GLuint program) {
@@ -180,7 +182,7 @@ static GLint vertex_parameter(GLuint index, GLenum parameter) {
     return value;
 }
 
-static NSDictionary *vertex_stream(GLuint index, GLuint first, GLuint vertices, NSUInteger *budget) {
+static NSDictionary *vertex_stream(GLuint index, GLuint first, GLuint vertices, NSUInteger *budget, BOOL binary) {
     GLint buffer = vertex_parameter(index, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING);
     GLint type = vertex_parameter(index, GL_VERTEX_ATTRIB_ARRAY_TYPE);
     GLint size = vertex_parameter(index, GL_VERTEX_ATTRIB_ARRAY_SIZE);
@@ -207,10 +209,10 @@ static NSDictionary *vertex_stream(GLuint index, GLuint first, GLuint vertices, 
     return @{@"location": @(index), @"type": @(type), @"components": @(size),
              @"normalized": @(vertex_parameter(index, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED)),
              @"integer": @(vertex_parameter(index, GL_VERTEX_ATTRIB_ARRAY_INTEGER)),
-             @"data": [packed base64EncodedStringWithOptions:0]};
+             @"data": binary ? packed : (id)[packed base64EncodedStringWithOptions:0]};
 }
 
-static NSArray *uniform_blocks(GLuint program) {
+static NSArray *uniform_blocks(GLuint program, BOOL binary) {
     GLint count = 0;
     glGetProgramiv(program, GL_ACTIVE_UNIFORM_BLOCKS, &count);
     NSMutableArray *blocks = [NSMutableArray array];
@@ -236,7 +238,7 @@ static NSArray *uniform_blocks(GLuint program) {
         NSData *bytes = buffer_slice(buffer, start, length);
         if (bytes)
             [blocks addObject:@{@"name": [NSString stringWithUTF8String:name.bytes], @"binding": @(slot),
-                                @"block": @(i), @"data": [bytes base64EncodedStringWithOptions:0]}];
+                                @"block": @(i), @"data": binary ? bytes : (id)[bytes base64EncodedStringWithOptions:0]}];
     }
     return blocks;
 }
@@ -254,7 +256,7 @@ static NSDictionary *snapshot(GLint program, int count, GLenum type, GLuint offs
     for (GLuint i = 0; i < (GLuint)limit; i++) {
         if (!vertex_parameter(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED))
             continue;
-        NSDictionary *stream = vertex_stream(i, first, vertices, &budget);
+        NSDictionary *stream = vertex_stream(i, first, vertices, &budget, NO);
         if (stream)
             [streams addObject:stream];
     }
@@ -264,7 +266,7 @@ static NSDictionary *snapshot(GLint program, int count, GLenum type, GLuint offs
     glGetIntegerv(GL_VIEWPORT, viewport);
     return @{@"version": @1, @"link": program_files[@(program)], @"first": @(first),
              @"vertices": @(vertices), @"indices": [indices base64EncodedStringWithOptions:0],
-             @"streams": streams, @"blocks": uniform_blocks(program),
+             @"streams": streams, @"blocks": uniform_blocks(program, NO),
              @"viewport": @[@(viewport[0]), @(viewport[1]), @(viewport[2]), @(viewport[3])]};
 }
 
@@ -290,7 +292,7 @@ static BOOL is_srgb(GLint format) {
            format == GL_SRGB8_ALPHA8 || (format >= 0x8C4C && format <= 0x8C4F);
 }
 
-static NSDictionary *capture_image(GLint texture, NSUInteger *remaining) {
+static NSDictionary *capture_image(GLint texture, NSUInteger *remaining, BOOL live) {
     GLint base = 0;
     GLint last = 0;
     glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, &base);
@@ -337,16 +339,16 @@ static NSDictionary *capture_image(GLint texture, NSUInteger *remaining) {
         return nil;
     NSString *file = [NSString stringWithFormat:@"image-%u.bin", (GLuint)texture];
     NSError *error = nil;
-    if (![pixels writeToFile:[session stringByAppendingPathComponent:file] options:NSDataWritingAtomic error:&error]) {
+    if (!live && ![pixels writeToFile:[session stringByAppendingPathComponent:file] options:NSDataWritingAtomic error:&error]) {
         NSLog(@"[metal] cannot save image: %@", error);
         return nil;
     }
     *remaining -= pixels.length;
-    return @{@"file": file, @"width": @(width), @"height": @(height), @"levels": @(levels), @"encoding": encoding,
+    return @{@"file": file, @"bytes": live ? pixels : (id)[NSNull null], @"width": @(width), @"height": @(height), @"levels": @(levels), @"encoding": encoding,
              @"swizzle": @[@(swizzle[0]), @(swizzle[1]), @(swizzle[2]), @(swizzle[3])]};
 }
 
-static NSDictionary *capture_material(GLuint program) {
+static NSDictionary *capture_material(GLuint program, NSSet *wanted) {
     GLint active = 0;
     GLint pbo = 0;
     GLint unit_count = 0;
@@ -363,10 +365,12 @@ static NSDictionary *capture_material(GLuint program) {
         glPixelStorei(keys[i], i == 0 ? 1 : 0);
     }
 
-    NSUInteger remaining = 96u << 20;
+    NSUInteger remaining = (wanted ? 16u : 96u) << 20;
     NSMutableDictionary *images = [NSMutableDictionary dictionary];
     NSMutableDictionary *samples = [NSMutableDictionary dictionary];
     for (NSDictionary *uniform in program_inputs(program, NO)) {
+        if (wanted && ![wanted containsObject:uniform[@"name"]])
+            continue;
         if ([uniform[@"type"] intValue] != GL_SAMPLER_2D || [uniform[@"size"] intValue] != 1)
             continue;
         GLint location = [uniform[@"location"] intValue];
@@ -386,7 +390,7 @@ static NSDictionary *capture_material(GLuint program) {
         NSString *key = [NSString stringWithFormat:@"%u", (GLuint)texture];
         if (!images[key]) {
             @autoreleasepool {
-                NSDictionary *image = capture_image(texture, &remaining);
+                NSDictionary *image = capture_image(texture, &remaining, wanted != nil);
                 if (image)
                     images[key] = image;
             }
@@ -437,7 +441,7 @@ void rt32_export_draw(unsigned frame, unsigned draw, unsigned mode, int count, u
         record[@"draw"] = @(draw);
         const char *material = getenv("RT32_METAL_MATERIAL");
         if (material && !strcmp(material, "1"))
-            record[@"material"] = capture_material(program);
+            record[@"material"] = capture_material(program, nil);
         NSError *error = nil;
         NSData *json = [NSJSONSerialization dataWithJSONObject:record options:0 error:&error];
         NSString *file = [session stringByAppendingPathComponent:@"geometry.rt32"];
@@ -445,5 +449,177 @@ void rt32_export_draw(unsigned frame, unsigned draw, unsigned mode, int count, u
             NSLog(@"[metal] cannot save draw: %@", error);
         else
             fprintf(stderr, "[metal] frame %u draw %u: %s\n", frame, draw, file.fileSystemRepresentation);
+    }
+}
+
+// Live inspection is independent of file capture. Keep all GL reads inside the guest draw, before UE3
+// can recycle its streaming buffers. Only Metal objects and immutable snapshots reach presentation.
+static NSDictionary *live_definition;
+static NSMutableDictionary *live_programs;
+static unsigned live_interval = 15;
+static unsigned live_number;
+static unsigned live_position;
+static BOOL live_wire;
+static BOOL live_enabled;
+
+static unsigned live_option(const char *name, unsigned fallback, unsigned maximum) {
+    const char *text = getenv(name);
+    if (!text || !*text)
+        return fallback;
+    char *end = NULL;
+    unsigned long value = strtoul(text, &end, 10);
+    return *end || value > maximum ? fallback : (unsigned)value;
+}
+
+static void live_configure(void) {
+    const char *mode = getenv("RT32_PRESENT");
+    const char *choice = getenv("RT32_METAL_LIVE");
+    if (!mode || strcmp(mode, "metal") || !choice || !*choice)
+        return;
+    live_interval = MAX(1u, live_option("RT32_METAL_INTERVAL", 15, 600));
+    live_number = live_option("RT32_METAL_INDEX", 0, 100000);
+    live_position = live_option("RT32_METAL_POSITION", 0, 30);
+    live_wire = !strcmp(choice, "mesh");
+    if (!live_wire) {
+        NSString *dir = [NSString stringWithUTF8String:choice];
+        if (!dir.isAbsolutePath)
+            return;
+        NSData *json = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"bindings.json"]];
+        NSDictionary *meta = json ? [NSJSONSerialization JSONObjectWithData:json options:0 error:NULL] : nil;
+        if (![meta isKindOfClass:NSDictionary.class] || ![meta[@"metal_binding_model"] isEqual:@"decoration"])
+            return;
+        NSMutableDictionary *settings = [meta mutableCopy];
+        for (NSString *stage in @[@"vert", @"frag"]) {
+            NSString *key = [@"linked." stringByAppendingString:stage];
+            NSString *source = [NSString stringWithFormat:@"scene.%@.metal", stage];
+            settings[key] = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:key]
+                                                     encoding:NSUTF8StringEncoding error:NULL];
+            settings[source] = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:source]
+                                                        encoding:NSUTF8StringEncoding error:NULL];
+            if (!settings[key] || !settings[source])
+                return;
+        }
+        live_definition = settings;
+        live_programs = [NSMutableDictionary dictionary];
+    }
+    live_enabled = YES;
+    fprintf(stderr, "[metal-live] %s, minimum interval %u frames\n", live_wire ? "mesh" : "material", live_interval);
+}
+
+void rt32_live_link(unsigned program, int linked) {
+    @autoreleasepool {
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            live_configure();
+            if (!live_enabled)
+                fprintf(stderr, "[metal-live] needs RT32_PRESENT=metal and mesh or a converted stage 4 folder\n");
+        });
+        if (!live_enabled || live_wire)
+            return;
+        [live_programs removeObjectForKey:@(program)];
+        if (!linked)
+            return;
+        NSArray *stages = linked_stages(program);
+        if (stages.count != 2)
+            return;
+        unsigned matched = 0;
+        for (NSDictionary *stage in stages) {
+            GLenum type = [stage[@"type"] unsignedIntValue];
+            if (type == GL_VERTEX_SHADER && [live_definition[@"linked.vert"] isEqual:stage[@"source"]])
+                matched |= 1;
+            if (type == GL_FRAGMENT_SHADER && [live_definition[@"linked.frag"] isEqual:stage[@"source"]])
+                matched |= 2;
+        }
+        if (matched != 3)
+            return;
+        NSMutableDictionary *locations = [NSMutableDictionary dictionary];
+        for (NSDictionary *input in program_inputs(program, YES))
+            locations[input[@"name"]] = input[@"location"];
+        live_programs[@(program)] = locations;
+        fprintf(stderr, "[metal-live] matched GL program %u\n", program);
+    }
+}
+
+static NSDictionary *live_snapshot(GLuint program, int count, GLenum type, GLuint offset, GLint base) {
+    GLuint first = 0;
+    GLuint vertices = 0;
+    NSData *indices = mesh_indices(count, type, offset, base, &first, &vertices);
+    if (!indices || vertices > 131072)
+        return nil;
+    GLint limit = 0;
+    glGetIntegerv(GL_MAX_VERTEX_ATTRIBS, &limit);
+    NSUInteger budget = 8u << 20;
+    NSMutableDictionary *streams = [NSMutableDictionary dictionary];
+    NSArray *inputs = live_wire ? @[@{@"location": @0}] : live_definition[@"vert"][@"inputs"];
+    if (!inputs.count)
+        return nil;
+    for (NSDictionary *input in inputs) {
+        NSNumber *index = live_wire ? @(live_position) : live_programs[@(program)][input[@"name"]];
+        if (!index || index.unsignedIntValue >= (GLuint)limit || !input[@"location"])
+            return nil;
+        GLuint location = index.unsignedIntValue;
+        if (!vertex_parameter(location, GL_VERTEX_ATTRIB_ARRAY_ENABLED))
+            return nil;
+        if (live_wire && (vertex_parameter(location, GL_VERTEX_ATTRIB_ARRAY_TYPE) != GL_FLOAT ||
+                          vertex_parameter(location, GL_VERTEX_ATTRIB_ARRAY_SIZE) < 3))
+            return nil;
+        NSDictionary *stream = vertex_stream(location, first, vertices, &budget, YES);
+        if (!stream)
+            return nil;
+        streams[input[@"location"]] = stream;
+    }
+    GLint viewport[4];
+    glGetIntegerv(GL_VIEWPORT, viewport);
+    if (viewport[2] <= 0 || viewport[3] <= 0)
+        return nil;
+    NSMutableDictionary *packet = [@{@"indices": indices, @"streams": streams, @"first": @(first),
+                                     @"width": @(viewport[2]), @"height": @(viewport[3])} mutableCopy];
+    if (!live_wire) {
+        packet[@"definition"] = live_definition;
+        packet[@"blocks"] = uniform_blocks(program, YES);
+        NSArray *textures = live_definition[@"frag"][@"textures"];
+        if (textures.count) {
+            NSSet *wanted = [NSSet setWithArray:[textures valueForKey:@"name"]];
+            packet[@"material"] = capture_material(program, wanted);
+        }
+    }
+    return packet;
+}
+
+void rt32_live_draw(unsigned frame, unsigned draw, unsigned mode, int count,
+                    unsigned type, unsigned offset, int base) {
+    extern volatile int host_mfx_off;
+    static unsigned next;
+    static unsigned attempted;
+    if (!live_enabled || host_mfx_off || rt32_live_disabled() || frame < next || frame == attempted || mode != GL_TRIANGLES ||
+        count < 3 || count > 393216 || (live_number && live_number != draw) ||
+        (live_wire && !live_number && count < 96))
+        return;
+    @autoreleasepool {
+        GLint program = 0;
+        glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+        if (!program || (!live_wire && !live_programs[@(program)]))
+            return;
+        // Never stall on a succession of readbacks when a layout cannot be translated.
+        if (live_wire) {
+            GLint limit = 0;
+            glGetIntegerv(GL_MAX_VERTEX_ATTRIBS, &limit);
+            if (live_position >= (unsigned)limit ||
+                !vertex_parameter(live_position, GL_VERTEX_ATTRIB_ARRAY_ENABLED) ||
+                vertex_parameter(live_position, GL_VERTEX_ATTRIB_ARRAY_TYPE) != GL_FLOAT ||
+                vertex_parameter(live_position, GL_VERTEX_ATTRIB_ARRAY_SIZE) < 3)
+                return;
+        }
+        attempted = frame;
+        next = frame + live_interval;
+        GLint previous = 0;
+        glGetIntegerv(GL_COPY_READ_BUFFER, &previous);
+        NSMutableDictionary *packet = [live_snapshot(program, count, type, offset, base) mutableCopy];
+        glBindBuffer(GL_COPY_READ_BUFFER, (GLuint)previous);
+        if (!packet)
+            return;
+        packet[@"frame"] = @(frame);
+        packet[@"interval"] = @(live_interval);
+        rt32_live_submit(packet);
     }
 }

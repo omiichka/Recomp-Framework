@@ -1,4 +1,6 @@
+#include <math.h>
 #import "metal_present.h"
+#import "metal_live.h"
 
 // Keep the shaders in the executable so the app and command-line launcher resolve them identically.
 static NSString *const present_source =
@@ -75,6 +77,8 @@ static NSString *const present_source =
 
     id<MTLCommandBuffer> commands = [_queue commandBuffer];
     commands.label = @"mac32 present";
+    extern volatile int host_present_count;
+    id<MTLTexture> inset = rt32_live_encode(commands, host_present_count + 1);
     id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
     if (!encoder)
         return nil;
@@ -86,6 +90,21 @@ static NSString *const present_source =
     [encoder setFragmentTexture:source atIndex:0];
     [encoder setFragmentSamplerState:(linear ? _linear : _nearest) atIndex:0];
     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    if (inset && viewport.width >= 320 && viewport.height >= 200) {
+        double scale = MIN(0.35 * viewport.width / inset.width, 0.35 * viewport.height / inset.height);
+        double width = floor(inset.width * scale);
+        double height = floor(inset.height * scale);
+        if (width >= 1 && height >= 1) {
+            MTLViewport small = { viewport.originX + viewport.width - width - 8,
+                                  viewport.originY + viewport.height - height - 8, width, height, 0, 1 };
+            float identity[4] = { 1, 1, 0, 0 };
+            [encoder setViewport:small];
+            [encoder setVertexBytes:identity length:sizeof identity atIndex:0];
+            [encoder setFragmentTexture:inset atIndex:0];
+            [encoder setFragmentSamplerState:_linear atIndex:0];
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
+    }
     [encoder endEncoding];
     return commands;
 }
