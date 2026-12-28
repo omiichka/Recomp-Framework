@@ -334,3 +334,25 @@ the viewport and is intended for targets at least as large as that viewport.
 
 The prototype blocks on both GL and Metal and reads resources back from GL.
 Use it to isolate rendering correctness. It is not a performance optimization.
+
+## Extended single-target passes
+
+Build with METAL_GROUPS=1 in a fresh build directory. RT32_METAL_STATE=1
+opts captured, compared and replaced passes into additional raster state.
+Start with compare. The extended path supports separate RGB and alpha
+blend factors and equations, channel masks, winding and face culling, and
+rectangular clipping. Read-only depth or eight-bit stencil can be imported
+into a private attachment. These imports synchronously read the viewport.
+Keep the viewport inside the attachments. Writes to either plane stay in
+GL, as do nonstandard depth ranges, extra render targets and multisampling.
+Depth conversion to float can affect equality at a boundary.
+
+For live 2D inputs, this mode preserves R and RG channels in 8-bit unorm,
+half or float and keeps RGBA32F at full precision. It checks mip coverage,
+honors LOD clamps and rejects LOD bias and unsupported float filtering.
+The offline geometry format is unchanged.
+
+Pass --compact to metal_programs.py to pack simple sampler and uniform
+block bindings into separate low slot ranges before producing MSL and
+reflection. This is optional. Reconvert the pair together, as metadata
+from an earlier translation may have different slot numbers.

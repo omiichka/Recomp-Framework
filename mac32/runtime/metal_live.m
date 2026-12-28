@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #import "metal_live.h"
+#import "metal_state.h"
 
 static NSDictionary *pending;
 static id<MTLTexture> output;
@@ -321,11 +322,36 @@ static id<MTLTexture> upload_image(NSDictionary *image) {
         if (cached)
             return cached;
     }
-    MTLPixelFormat format = MTLPixelFormatRGBA8Unorm;
-    if ([image[@"encoding"] isEqual:@"rgba16f"])
-        format = MTLPixelFormatRGBA16Float;
-    if ([image[@"encoding"] isEqual:@"srgb8"])
-        format = MTLPixelFormatRGBA8Unorm_sRGB;
+    static const struct {
+        const char *encoding;
+        MTLPixelFormat format;
+        unsigned bytes;
+    } formats[] = {
+        { "rgba8", MTLPixelFormatRGBA8Unorm, 4 },
+        { "srgb8", MTLPixelFormatRGBA8Unorm_sRGB, 4 },
+        { "r8", MTLPixelFormatR8Unorm, 1 },
+        { "rg8", MTLPixelFormatRG8Unorm, 2 },
+        { "r16f", MTLPixelFormatR16Float, 2 },
+        { "rg16f", MTLPixelFormatRG16Float, 4 },
+        { "rgba16f", MTLPixelFormatRGBA16Float, 8 },
+        { "r32f", MTLPixelFormatR32Float, 4 },
+        { "rg32f", MTLPixelFormatRG32Float, 8 },
+        { "rgba32f", MTLPixelFormatRGBA32Float, 16 },
+    };
+    MTLPixelFormat format = MTLPixelFormatInvalid;
+    NSUInteger pixel_size = 0;
+    const char *encoding = [image[@"encoding"] UTF8String];
+    if (!encoding)
+        return nil;
+    for (unsigned i = 0; i < sizeof formats / sizeof formats[0]; i++) {
+        if (!strcmp(encoding, formats[i].encoding)) {
+            format = formats[i].format;
+            pixel_size = formats[i].bytes;
+            break;
+        }
+    }
+    if (!pixel_size)
+        return nil;
     MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
                                                                                   width:w height:h mipmapped:levels > 1];
     desc.storageMode = MTLStorageModeShared;
@@ -337,7 +363,7 @@ static id<MTLTexture> upload_image(NSDictionary *image) {
         return nil;
     NSUInteger cursor = 0;
     for (NSUInteger level = 0; level < levels; level++) {
-        NSUInteger row = w * (format == MTLPixelFormatRGBA16Float ? 8 : 4);
+        NSUInteger row = w * pixel_size;
         if (row * h > bytes.length - cursor)
             return nil;
         [texture replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:level
@@ -367,7 +393,8 @@ static id<MTLSamplerState> sampling(NSDictionary *sample) {
         return nil;
     NSArray *key = nil;
     if (upload_cache) {
-        key = @[@"sampler", @(s), @(t), @([sample[@"minFilter"] intValue]), @([sample[@"magFilter"] intValue])];
+        key = @[@"sampler", @(s), @(t), @([sample[@"minFilter"] intValue]), @([sample[@"magFilter"] intValue]),
+                sample[@"minLod"] ?: @0, sample[@"maxLod"] ?: @(-1)];
         id<MTLSamplerState> cached = cached_input(key, nil);
         if (cached)
             return cached;
@@ -375,6 +402,10 @@ static id<MTLSamplerState> sampling(NSDictionary *sample) {
     MTLSamplerDescriptor *desc = [MTLSamplerDescriptor new];
     desc.sAddressMode = s;
     desc.tAddressMode = t;
+    if (sample[@"maxLod"]) {
+        desc.lodMinClamp = [sample[@"minLod"] floatValue];
+        desc.lodMaxClamp = [sample[@"maxLod"] floatValue];
+    }
     GLint min_filter = [sample[@"minFilter"] intValue];
     GLint mag_filter = [sample[@"magFilter"] intValue];
     desc.minFilter = (min_filter & 1) ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
@@ -402,6 +433,12 @@ static BOOL add_images(NSArray *resources, NSDictionary *material, NSMutableDict
         if (!images[image])
             images[image] = upload_image(material[@"images"][image]);
         textures[slot] = images[image];
+        if (!current_device.supports32BitFloatFiltering &&
+            [material[@"images"][image][@"encoding"] hasSuffix:@"32f"] &&
+            ([sample[@"magFilter"] intValue] != GL_NEAREST ||
+             ([sample[@"minFilter"] intValue] != GL_NEAREST &&
+              [sample[@"minFilter"] intValue] != GL_NEAREST_MIPMAP_NEAREST)))
+            return NO;
         samplers[slot] = sampling(sample);
         if (!textures[slot] || !samplers[slot])
             return NO;
@@ -409,8 +446,13 @@ static BOOL add_images(NSArray *resources, NSDictionary *material, NSMutableDict
     return YES;
 }
 
-static NSDictionary *pipeline_for(NSString *key, MTLVertexDescriptor *layout, id<MTLTexture> color, BOOL preview) {
-    // One fixed shader pair, attachment formats, sample count and blend mode per run.
+#include "metal_encode_state.inc"
+
+static NSDictionary *pipeline_for(NSString *layoutKey, MTLVertexDescriptor *layout, id<MTLTexture> color,
+                                  BOOL preview, const RT32DrawState *draw) {
+    id key = layoutKey;
+    if (draw)
+        key = @[layoutKey, [NSData dataWithBytes:&draw->color length:sizeof draw->color]];
     id cached = pipelines[key];
     if (cached)
         return cached == NSNull.null ? nil : cached;
@@ -422,6 +464,13 @@ static NSDictionary *pipeline_for(NSString *key, MTLVertexDescriptor *layout, id
     desc.vertexDescriptor = layout;
     desc.colorAttachments[0].pixelFormat = color.pixelFormat;
     desc.depthAttachmentPixelFormat = preview ? depth.pixelFormat : MTLPixelFormatInvalid;
+    if (draw) {
+        apply_color(desc.colorAttachments[0], &draw->color);
+        if (draw->depth)
+            desc.depthAttachmentPixelFormat = draw->color.attachment;
+        if (draw->stencil)
+            desc.stencilAttachmentPixelFormat = draw->color.attachment;
+    }
     desc.label = @"mac32 live indexed draw";
     NSError *error = nil;
     MTLRenderPipelineReflection *reflection = nil;
@@ -508,7 +557,14 @@ static BOOL render_packet(id<MTLCommandBuffer> commands, NSDictionary *packet, i
             return NO;
     } else if (!bounds_buffer(packet, inputs))
         return NO;
-    NSDictionary *entry = pipeline_for(key, layout, color, preview);
+    RT32DrawState state = {0};
+    NSData *encoded = packet[@"drawState"];
+    if (encoded) {
+        if (preview || encoded.length != sizeof state)
+            return NO;
+        [encoded getBytes:&state length:sizeof state];
+    }
+    NSDictionary *entry = pipeline_for([key copy], layout, color, preview, encoded ? &state : NULL);
     MTLRenderPipelineReflection *reflection = entry[@"reflection"];
     if (!entry || !resources_ready(reflection.vertexArguments, inputs, nil, nil) ||
         !resources_ready(reflection.fragmentArguments, constants, textures, samplers))
@@ -533,13 +589,24 @@ static BOOL render_packet(id<MTLCommandBuffer> commands, NSDictionary *packet, i
         pass.depthAttachment.clearDepth = 1;
         pass.depthAttachment.storeAction = MTLStoreActionDontCare;
     }
+    id<MTLDepthStencilState> tests = nil;
+    if (state.depth || state.stencil) {
+        tests = attach_tests(commands, packet, pass, &state);
+        if (!tests)
+            return NO;
+    }
     id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
     if (!encoder)
         return NO;
     [encoder setRenderPipelineState:entry[@"state"]];
     if (preview)
         [encoder setDepthStencilState:depth_test];
-    [encoder setCullMode:MTLCullModeNone];
+    if (tests)
+        [encoder setDepthStencilState:tests];
+    if (encoded)
+        set_raster(encoder, &state);
+    else
+        [encoder setCullMode:MTLCullModeNone];
     [encoder setTriangleFillMode:definition ? MTLTriangleFillModeFill : MTLTriangleFillModeLines];
     for (NSNumber *slot in inputs)
         [encoder setVertexBuffer:inputs[slot] offset:0 atIndex:slot.unsignedIntegerValue];

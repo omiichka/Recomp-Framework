@@ -4,6 +4,7 @@
 #import <OpenGL/gl3.h>
 #import "metal_present.h"
 #import "metal_live.h"
+#import "metal_state.h"
 
 // Capture at link time. Shader names can be recycled, and glShaderSource may have been rewritten by the runtime.
 static NSArray *linked_stages(GLuint program) {
@@ -384,6 +385,33 @@ static NSDictionary *capture_image(GLint texture, NSUInteger *remaining, BOOL li
     // Convert compressed formats with GL. Keep signed and HDR values out of the unsigned normalization path.
     BOOL wide = channel != GL_UNSIGNED_NORMALIZED || level_parameter(base, GL_TEXTURE_RED_SIZE) > 8;
     NSString *encoding = wide ? @"rgba16f" : (is_srgb(format) ? @"srgb8" : @"rgba8");
+    GLenum read_format = GL_RGBA;
+    GLenum read_type = wide ? GL_HALF_FLOAT : GL_UNSIGNED_BYTE;
+    unsigned pixel_size = wide ? 8 : 4;
+    if (live && rt32_extended_state()) {
+        // Preserve the driver's raw channel count. Metal supplies zero in absent
+        // color channels and one for missing alpha before applying the swizzle.
+        switch (format) {
+            case GL_R8:
+            case GL_R16F:
+            case GL_R32F:
+                read_format = GL_RED;
+                break;
+            case GL_RG8:
+            case GL_RG16F:
+            case GL_RG32F:
+                read_format = GL_RG;
+                break;
+        }
+        if (format == GL_R32F || format == GL_RG32F || format == GL_RGBA32F)
+            read_type = GL_FLOAT;
+        unsigned channels = read_format == GL_RED ? 1 : read_format == GL_RG ? 2 : 4;
+        pixel_size = channels * (read_type == GL_FLOAT ? 4 : wide ? 2 : 1);
+        if (channels != 4 || read_type == GL_FLOAT) {
+            NSString *prefix = channels == 1 ? @"r" : channels == 2 ? @"rg" : @"rgba";
+            encoding = [prefix stringByAppendingString:read_type == GL_FLOAT ? @"32f" : wide ? @"16f" : @"8"];
+        }
+    }
     GLint swizzle[4] = { GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA };
     glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_RGBA, swizzle);
     NSMutableData *pixels = [NSMutableData data];
@@ -394,12 +422,12 @@ static NSDictionary *capture_image(GLint texture, NSUInteger *remaining, BOOL li
         if (level_parameter(level, GL_TEXTURE_WIDTH) != w || level_parameter(level, GL_TEXTURE_HEIGHT) != h ||
             level_parameter(level, GL_TEXTURE_INTERNAL_FORMAT) != format)
             break;
-        NSUInteger bytes = (NSUInteger)w * h * (wide ? 8 : 4);
+        NSUInteger bytes = (NSUInteger)w * h * pixel_size;
         if (bytes > *remaining - pixels.length)
             return nil;
         NSUInteger start = pixels.length;
         [pixels increaseLengthBy:bytes];
-        glGetTexImage(GL_TEXTURE_2D, level, GL_RGBA, wide ? GL_HALF_FLOAT : GL_UNSIGNED_BYTE,
+        glGetTexImage(GL_TEXTURE_2D, level, read_format, read_type,
                       (uint8_t *)pixels.mutableBytes + start);
         levels++;
         if (w == 1 && h == 1)
@@ -418,6 +446,15 @@ static NSDictionary *capture_image(GLint texture, NSUInteger *remaining, BOOL li
     *remaining -= pixels.length;
     return @{@"file": file, @"bytes": live ? pixels : (id)[NSNull null], @"width": @(width), @"height": @(height), @"levels": @(levels), @"encoding": encoding,
              @"swizzle": @[@(swizzle[0]), @(swizzle[1]), @(swizzle[2]), @(swizzle[3])]};
+}
+
+static GLfloat sampling_float(GLuint sampler, GLenum key) {
+    GLfloat value = 0;
+    if (sampler)
+        glGetSamplerParameterfv(sampler, key, &value);
+    else
+        glGetTexParameterfv(GL_TEXTURE_2D, key, &value);
+    return value;
 }
 
 static NSDictionary *capture_material(GLuint program, NSSet *wanted) {
@@ -469,6 +506,34 @@ static NSDictionary *capture_material(GLuint program, NSSet *wanted) {
         }
         if (!images[key])
             continue;
+        if (wanted && rt32_extended_state()) {
+            float low = sampling_float(sampler, GL_TEXTURE_MIN_LOD);
+            float high = sampling_float(sampler, GL_TEXTURE_MAX_LOD);
+            if (sampling_float(sampler, GL_TEXTURE_LOD_BIAS) != 0 || high < 0 || low > high)
+                continue;
+            GLint min = sampling_parameter(sampler, GL_TEXTURE_MIN_FILTER);
+            if (min != GL_LINEAR && min != GL_NEAREST) {
+                GLint maxLevel = 0;
+                GLint base = 0;
+                glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, &maxLevel);
+                glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, &base);
+                NSDictionary *image = images[key];
+                int extent = MAX([image[@"width"] intValue], [image[@"height"] intValue]);
+                int needed = 1;
+                while (extent > 1 && needed <= maxLevel - base) {
+                    extent >>= 1;
+                    needed++;
+                }
+                if ([image[@"levels"] intValue] < needed)
+                    continue;
+            }
+            samples[uniform[@"name"]] = @{@"image": key, @"unit": @(unit), @"minLod": @(MAX(0.f, low)),
+                                          @"maxLod": @(high), @"minFilter": @(min),
+                                          @"wrapS": @(sampling_parameter(sampler, GL_TEXTURE_WRAP_S)),
+                                          @"wrapT": @(sampling_parameter(sampler, GL_TEXTURE_WRAP_T)),
+                                          @"magFilter": @(sampling_parameter(sampler, GL_TEXTURE_MAG_FILTER))};
+            continue;
+        }
         samples[uniform[@"name"]] = @{@"image": key, @"unit": @(unit),
                                      @"wrapS": @(sampling_parameter(sampler, GL_TEXTURE_WRAP_S)),
                                      @"wrapT": @(sampling_parameter(sampler, GL_TEXTURE_WRAP_T)),

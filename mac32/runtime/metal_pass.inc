@@ -20,13 +20,19 @@ static GLint pass_attachment(GLenum key) {
     return value;
 }
 
+#import "metal_state.h"
+#include "metal_capture_state.inc"
+
 int rt32_pass_eligible(void) {
     extern volatile int gl_samples_active;
     if (gl_samples_active || !pass_value(GL_DRAW_FRAMEBUFFER_BINDING) ||
         pass_value(GL_DRAW_BUFFER0) != GL_COLOR_ATTACHMENT0 || pass_value(GL_SAMPLE_BUFFERS))
         return 0;
-    if (glIsEnabled(GL_DEPTH_TEST) || glIsEnabled(GL_STENCIL_TEST) || glIsEnabled(GL_BLEND) ||
-        glIsEnabled(GL_CULL_FACE) || glIsEnabled(GL_COLOR_LOGIC_OP) || glIsEnabled(GL_RASTERIZER_DISCARD) ||
+    BOOL extended = rt32_extended_state();
+    if (!extended && (glIsEnabled(GL_DEPTH_TEST) || glIsEnabled(GL_STENCIL_TEST) ||
+                      glIsEnabled(GL_BLEND) || glIsEnabled(GL_CULL_FACE)))
+        return 0;
+    if (glIsEnabled(GL_COLOR_LOGIC_OP) || glIsEnabled(GL_RASTERIZER_DISCARD) ||
         glIsEnabled(GL_DEPTH_CLAMP) || glIsEnabled(GL_POLYGON_OFFSET_FILL) || glIsEnabled(GL_PRIMITIVE_RESTART))
         return 0;
     GLint query = 0;
@@ -48,7 +54,7 @@ int rt32_pass_eligible(void) {
     if (viewport[0] || viewport[1] || viewport[2] <= 0 || viewport[3] <= 0 ||
         viewport[2] > 4096 || viewport[3] > 4096 || (uint64_t)viewport[2] * viewport[3] > 8388608)
         return 0;
-    if (glIsEnabled(GL_SCISSOR_TEST)) {
+    if (!extended && glIsEnabled(GL_SCISSOR_TEST)) {
         GLint box[4];
         glGetIntegerv(GL_SCISSOR_BOX, box);
         if (box[0] || box[1] || box[2] < viewport[2] || box[3] < viewport[3])
@@ -60,7 +66,7 @@ int rt32_pass_eligible(void) {
         return 0;
     GLboolean mask[4];
     glGetBooleanv(GL_COLOR_WRITEMASK, mask);
-    if (!mask[0] || !mask[1] || !mask[2] || !mask[3])
+    if (!extended && (!mask[0] || !mask[1] || !mask[2] || !mask[3]))
         return 0;
     GLint count = pass_value(GL_MAX_DRAW_BUFFERS);
     for (GLint i = 1; i < count; i++)
@@ -156,8 +162,13 @@ static BOOL pass_copy(GLuint source, GLuint destination, int w, int h) {
     BOOL ready = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
                  glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
                  glGetError() == GL_NO_ERROR;
+    BOOL scissor = rt32_extended_state() && glIsEnabled(GL_SCISSOR_TEST);
+    if (scissor)
+        glDisable(GL_SCISSOR_TEST);
     if (ready)
         glBlitFramebuffer(0, 0, w, h, 0, h, w, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    if (scissor)
+        glEnable(GL_SCISSOR_TEST);
     glReadBuffer((GLenum)selection);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, read);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
@@ -228,6 +239,11 @@ int rt32_pass_bridge(NSDictionary *packet, BOOL compare) {
     int w = [packet[@"width"] intValue];
     int h = [packet[@"height"] intValue];
     GLuint original = (GLuint)pass_value(GL_DRAW_FRAMEBUFFER_BINDING);
+    if (rt32_extended_state()) {
+        packet = packet_with_state(packet, original, w, h);
+        if (!packet)
+            return RT32_GL_DRAW;
+    }
     if (!pass_storage(w, h) || !pass_copy(original, pass_fb, w, h))
         return RT32_GL_DRAW;
     // The two APIs share storage but have no common fence. Never submit the dependent GPU work early.
