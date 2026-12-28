@@ -36,6 +36,11 @@ ifeq ($(RECOMP_IR),1)
 CFLAGS += -DRECOMP_IR
 endif
 
+# Keep the draw queue and its barriers out of existing builds.
+ifeq ($(METAL_GROUPS),1)
+CFLAGS += -DRT32_METAL_GROUPS
+endif
+
 gen:
 	$(PYTHON) $(M32)/tools/recomp32.py $(GAME_BIN) $(TEXT_LO) $(TEXT_HI) $(GEN_DIR) $(if $(HLE),--hle $(HLE)) \
 	    $(if $(filter 1,$(RECOMP_IR)),--ir)

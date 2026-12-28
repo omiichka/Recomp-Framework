@@ -245,6 +245,82 @@ visual mismatches automatically. Remove RT32_METAL_PASS and RT32_METAL_LIVE
 to return to ordinary Metal presentation, or unset RT32_PRESENT as well to
 restore the original path.
 
+### Optional draw budget and Metal input cache
+
+By default, replace mode tries one eligible draw per frame. Set
+RT32_METAL_DRAWS to an integer from 1 to 8 to change that budget. A failed
+snapshot or bridge call also spends one attempt. The original shader and
+state checks still apply to every draw. Each replacement finishes before
+the next GL command. Capture and compare retain their previous cadence.
+A specific draw selector still restricts which draws can be replaced.
+
+RT32_METAL_CACHE_MB enables reuse of live Metal buffers, 2D textures and
+samplers. Set it to 1 through 256 MiB. Zero, unset or out-of-range values
+disable caching. Start with a small draw budget and a 32 MiB cache.
+
+```sh
+RT32_PRESENT=metal RT32_METAL_LIVE="$program" RT32_METAL_PASS=replace \
+  RT32_METAL_DRAWS=2 RT32_METAL_CACHE_MB=32 "$GAME"
+```
+
+The cache holds at most 128 entries and evicts the least recently used
+inputs first. It charges CPU snapshots and Metal buffer and texture
+allocations against the byte limit. Samplers and bookkeeping are bounded
+by entry count. In-flight resources can outlive eviction. Every 256
+lookups, [metal-cache] reports cumulative hits, misses and evictions.
+
+A hit requires the same layout and complete input bytes. Render targets
+are never cached here. GL readback and synchronization still happen.
+Changing inputs can make caching more expensive, and raising the draw
+budget can increase stalls. To restore the defaults unset both variables.
+
+### Grouped indexed draws and a private color target
+
+Build the mac32 game with METAL_GROUPS=1 to compile in these features.
+Use a fresh BUILD directory when changing this switch. Both options
+below default to off, including in an enabled build. Existing capture
+and preview paths do not queue guest draws.
+
+```sh
+RT32_PRESENT=metal RT32_METAL_LIVE="$program" RT32_METAL_PASS=replace \
+  RT32_METAL_DRAWS=4 RT32_METAL_BATCH=4 "$GAME"
+```
+
+RT32_METAL_BATCH accepts 2 through 8 in replace mode. RT32_METAL_DRAWS
+still limits individual attempts per frame, including failed attempts.
+A specific RT32_METAL_INDEX, GL sample queries requested at startup,
+GL tracing, GL checking or the R11 clamp override disable grouping.
+
+Only adjacent glDrawElementsBaseVertex triangle lists on the same render
+thread can share a pass. They need a buffer-backed contiguous index range,
+an identical index type and base vertex, the same program and no intervening
+state change. The combined range is limited to 393216 indices and the live
+snapshot limits. Uses of vertex ID and transform feedback varyings stay
+on the immediate path. Keep guest GL work on one context and one render
+thread. A new GL shim that changes state or observes rendering must call
+gl_trace first or explicitly call rt32_flush_group before touching GL.
+
+A run ends on a barrier, a rejected draw, a discontinuity, the attempt
+limit or presentation. Nothing holds the context lock across guest code.
+One snapshot covers the whole run. Interleaved attributes can reuse the
+most recent source window within that snapshot. There is no assumption
+that a GL buffer retains the same contents between runs. Separate indexed
+commands share the Metal encoder and one GL to Metal round trip. If the
+bridge rejects the run, GL replays each original range in order.
+
+The [metal-group] counters include singletons in groups. The batched draw counter
+includes only successful members of runs of two or more. The replay counter counts
+individual draws returned to GL. These counters are separate from the
+immediate [metal-pass] path.
+
+Set RT32_METAL_PRIVATE=1 independently in compare or replace mode to draw
+into one reusable private Metal color texture. Two GPU blits in the same
+command buffer import the original image and export the result through
+the shared IOSurface. This preserves uncovered pixels. The extra copies
+can cost more than direct rendering into the surface. The shared bridge
+still waits on GL and Metal once per run. It does not own the guest FBO.
+
+
 ### Limits
 
 The supported subset is a single linear 8-bit RGBA color attachment at slot

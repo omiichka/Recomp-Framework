@@ -6,6 +6,7 @@
 #include "rt.h"
 #include "tables.h"
 #include "game32.h"
+#include "metal_live.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -265,6 +266,7 @@ static void dispatch(CPU *c) {
             return;
         if (!strcmp(cls, "NSOpenGLContext")) {
             if (!strcmp(sel, "clearCurrentContext")) {
+                rt32_flush_group();
                 CGLSetCurrentContext(NULL);
                 RET(0);
                 return;
@@ -334,6 +336,7 @@ static void dispatch(CPU *c) {
         if (!strcmp(sel, "makeCurrentContext")) {
             extern void *host_cgl_context(void);
             extern void host_note_gl_bind(void);
+            rt32_flush_group();
             host_note_gl_bind();
             CGLSetCurrentContext((CGLContextObj)host_cgl_context());
             RET(0);

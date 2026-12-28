@@ -1070,6 +1070,7 @@ static void swap_buffers(CGLContextObj context) {
 
 void host_present(void) {
     static int present;
+    rt32_flush_group();
     present++;
     host_present_count = present;
     CGLContextObj context = host_ctx ? host_ctx : CGLGetCurrentContext();

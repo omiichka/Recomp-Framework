@@ -4,6 +4,8 @@
 #import <OpenGL/gl3.h>
 #import <simd/simd.h>
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
 #import "metal_live.h"
 
 static NSDictionary *pending;
@@ -16,6 +18,87 @@ static id<MTLDevice> current_device;
 static NSMutableDictionary *pipelines;
 static unsigned expires;
 static BOOL disabled;
+
+// Owned by the render thread. Cache only immutable inputs, never render targets.
+// A GL object name can be recycled or rewritten between consecutive draws.
+@interface RT32UploadEntry : NSObject {
+@public
+    NSArray *layout;
+    NSData *snapshot;
+    id object;
+    NSUInteger cost;
+}
+@end
+@implementation RT32UploadEntry
+@end
+
+static NSMutableArray<RT32UploadEntry *> *upload_cache;
+static NSUInteger upload_budget;
+static NSUInteger upload_used;
+static unsigned cache_hits, cache_misses, cache_evictions;
+
+static void reset_upload_cache(void) {
+    upload_cache = nil;
+    upload_used = upload_budget = 0;
+    cache_hits = cache_misses = cache_evictions = 0;
+    const char *text = getenv("RT32_METAL_CACHE_MB");
+    if (!text || !*text)
+        return;
+    char *end = NULL;
+    unsigned long mb = strtoul(text, &end, 10);
+    if (*end || !mb || mb > 256)
+        return;
+    upload_budget = (NSUInteger)mb * 1024 * 1024;
+    upload_cache = [NSMutableArray array];
+    fprintf(stderr, "[metal-cache] %lu MiB, up to 128 inputs\n", mb);
+}
+
+static id cached_input(NSArray *layout, NSData *bytes) {
+    if (!layout)
+        return nil;
+    // The most recently used input is last. Never trust a partial byte match.
+    RT32UploadEntry *hit = nil;
+    for (NSUInteger i = upload_cache.count; i > 0; --i) {
+        RT32UploadEntry *entry = upload_cache[i - 1];
+        if (entry->snapshot.length != bytes.length || ![entry->layout isEqualToArray:layout])
+            continue;
+        if (bytes != entry->snapshot && ![entry->snapshot isEqualToData:bytes])
+            continue;
+        hit = entry;
+        if (i != upload_cache.count) {
+            [upload_cache removeObjectAtIndex:i - 1];
+            [upload_cache addObject:hit];
+        }
+        break;
+    }
+    if (hit)
+        cache_hits++;
+    else
+        cache_misses++;
+    if ((cache_hits + cache_misses) % 256 == 0)
+        fprintf(stderr, "[metal-cache] hits %u misses %u evicted %u retained %zu KiB\n",
+                cache_hits, cache_misses, cache_evictions, (size_t)(upload_used / 1024));
+    return hit ? hit->object : nil;
+}
+
+static void remember_input(NSArray *layout, NSData *bytes, id object, NSUInteger allocation) {
+    if (!layout || !object || allocation > upload_budget || bytes.length > upload_budget - allocation)
+        return;
+    NSUInteger cost = bytes.length + allocation;
+    while (upload_cache.count >= 128 || upload_used > upload_budget - cost) {
+        RT32UploadEntry *oldest = upload_cache.firstObject;
+        upload_used -= oldest->cost;
+        [upload_cache removeObjectAtIndex:0];
+        cache_evictions++;
+    }
+    RT32UploadEntry *entry = [RT32UploadEntry new];
+    entry->layout = [layout copy];
+    entry->snapshot = [bytes copy];
+    entry->object = object;
+    entry->cost = cost;
+    [upload_cache addObject:entry];
+    upload_used += cost;
+}
 
 int rt32_live_disabled(void) {
     return disabled;
@@ -50,6 +133,7 @@ static BOOL setup(id<MTLDevice> device, NSDictionary *definition) {
     if (device == current_device && vertex && fragment && depth_test)
         return YES;
     current_device = device;
+    reset_upload_cache();
     pipelines = [NSMutableDictionary dictionary];
     output = nil;
     depth = nil;
@@ -97,7 +181,14 @@ static BOOL targets(NSDictionary *packet) {
 static id<MTLBuffer> upload(NSData *bytes) {
     if (!bytes.length)
         return nil;
-    return [current_device newBufferWithBytes:bytes.bytes length:bytes.length options:MTLResourceStorageModeShared];
+    NSArray *key = upload_cache && bytes.length <= upload_budget / 2 ? @[@"buffer"] : nil;
+    id<MTLBuffer> buffer = cached_input(key, bytes);
+    if (buffer)
+        return buffer;
+    buffer = [current_device newBufferWithBytes:bytes.bytes length:bytes.length options:MTLResourceStorageModeShared];
+    if (key && buffer)
+        remember_input(key, bytes, buffer, buffer.allocatedSize);
+    return buffer;
 }
 
 // Layout is part of the pipeline key. Vertex attributes use high buffer slots, constant blocks use low ones.
@@ -223,6 +314,13 @@ static id<MTLTexture> upload_image(NSDictionary *image) {
     NSArray *map = image[@"swizzle"];
     if (!w || !h || !levels || map.count != 4)
         return nil;
+    NSArray *key = nil;
+    if (upload_cache && bytes.length && bytes.length <= upload_budget) {
+        key = @[@"texture", @(w), @(h), @(levels), [map copy], [image[@"encoding"] copy] ?: @""];
+        id<MTLTexture> cached = cached_input(key, bytes);
+        if (cached)
+            return cached;
+    }
     MTLPixelFormat format = MTLPixelFormatRGBA8Unorm;
     if ([image[@"encoding"] isEqual:@"rgba16f"])
         format = MTLPixelFormatRGBA16Float;
@@ -248,6 +346,8 @@ static id<MTLTexture> upload_image(NSDictionary *image) {
         w = MAX(1, w / 2);
         h = MAX(1, h / 2);
     }
+    if (key && texture)
+        remember_input(key, bytes, texture, texture.allocatedSize);
     return texture;
 }
 
@@ -265,6 +365,13 @@ static id<MTLSamplerState> sampling(NSDictionary *sample) {
     MTLSamplerAddressMode s, t;
     if (!address_mode([sample[@"wrapS"] intValue], &s) || !address_mode([sample[@"wrapT"] intValue], &t))
         return nil;
+    NSArray *key = nil;
+    if (upload_cache) {
+        key = @[@"sampler", @(s), @(t), @([sample[@"minFilter"] intValue]), @([sample[@"magFilter"] intValue])];
+        id<MTLSamplerState> cached = cached_input(key, nil);
+        if (cached)
+            return cached;
+    }
     MTLSamplerDescriptor *desc = [MTLSamplerDescriptor new];
     desc.sAddressMode = s;
     desc.tAddressMode = t;
@@ -276,7 +383,10 @@ static id<MTLSamplerState> sampling(NSDictionary *sample) {
         desc.mipFilter = MTLSamplerMipFilterNearest;
     if (min_filter == GL_LINEAR_MIPMAP_LINEAR || min_filter == GL_NEAREST_MIPMAP_LINEAR)
         desc.mipFilter = MTLSamplerMipFilterLinear;
-    return [current_device newSamplerStateWithDescriptor:desc];
+    id<MTLSamplerState> state = [current_device newSamplerStateWithDescriptor:desc];
+    if (key && state)
+        remember_input(key, nil, state, 0);
+    return state;
 }
 
 static BOOL add_images(NSArray *resources, NSDictionary *material, NSMutableDictionary *textures,
@@ -356,6 +466,21 @@ static BOOL resources_ready(NSArray<MTLArgument *> *arguments, NSDictionary *buf
     return YES;
 }
 
+#ifdef RT32_METAL_GROUPS
+static BOOL valid_index_ranges(NSArray<NSNumber *> *ranges, NSUInteger bytes) {
+    if (ranges.count < 2 || ranges.count > 8 || bytes % sizeof(uint32_t))
+        return NO;
+    NSUInteger remaining = bytes / sizeof(uint32_t);
+    for (NSNumber *range in ranges) {
+        NSUInteger count = range.unsignedIntegerValue;
+        if (!count || count % 3 || count > remaining)
+            return NO;
+        remaining -= count;
+    }
+    return remaining == 0;
+}
+#endif
+
 static BOOL render_packet(id<MTLCommandBuffer> commands, NSDictionary *packet, id<MTLTexture> destination) {
     BOOL preview = destination == nil;
     NSDictionary *definition = packet[@"definition"];
@@ -391,6 +516,11 @@ static BOOL render_packet(id<MTLCommandBuffer> commands, NSDictionary *packet, i
     id<MTLBuffer> indices = upload(packet[@"indices"]);
     if (!indices)
         return NO;
+#ifdef RT32_METAL_GROUPS
+    NSArray<NSNumber *> *ranges = packet[@"indexCounts"];
+    if (ranges && (preview || !valid_index_ranges(ranges, indices.length)))
+        return NO;
+#endif
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture = color;
     // In the game the destination already contains the earlier draws. Preserve uncovered pixels.
@@ -419,8 +549,22 @@ static BOOL render_packet(id<MTLCommandBuffer> commands, NSDictionary *packet, i
         [encoder setFragmentTexture:textures[slot] atIndex:slot.unsignedIntegerValue];
         [encoder setFragmentSamplerState:samplers[slot] atIndex:slot.unsignedIntegerValue];
     }
-    [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:indices.length / 4
-                        indexType:MTLIndexTypeUInt32 indexBuffer:indices indexBufferOffset:0];
+#ifdef RT32_METAL_GROUPS
+    if (ranges) {
+        // Preserve primitive numbering within each draw and bind the shared inputs only once.
+        NSUInteger offset = 0;
+        for (NSNumber *range in ranges) {
+            NSUInteger count = range.unsignedIntegerValue;
+            [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:count
+                                indexType:MTLIndexTypeUInt32 indexBuffer:indices indexBufferOffset:offset];
+            offset += count * sizeof(uint32_t);
+        }
+    } else
+#endif
+    {
+        [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:indices.length / 4
+                            indexType:MTLIndexTypeUInt32 indexBuffer:indices indexBufferOffset:0];
+    }
     [encoder endEncoding];
     return YES;
 }

@@ -7,6 +7,15 @@ void rt32_live_draw(unsigned frame, unsigned draw, unsigned mode, int count,
                     unsigned type, unsigned offset, int base);
 // Render-thread routes. A skipped or rejected candidate falls through to the guest draw.
 enum { RT32_GL_DRAW, RT32_COMPARE_DRAW, RT32_REPLACED_DRAW };
+#ifdef RT32_METAL_GROUPS
+enum { RT32_DEFERRED_DRAW = RT32_REPLACED_DRAW + 1 };
+extern _Thread_local unsigned rt32_group_size;
+void rt32_finish_group_locked(void);
+void rt32_flush_group(void);
+#else
+static inline void rt32_flush_group(void) {
+}
+#endif
 int rt32_route_draw(unsigned frame, unsigned draw, unsigned mode, int count,
                     unsigned type, unsigned offset, int base);
 void rt32_compare_after_draw(unsigned frame, unsigned draw);

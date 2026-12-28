@@ -550,7 +550,23 @@ volatile uint32_t gl_tex_comp;
 volatile uint32_t gl_tex_plain;
 volatile uint32_t gl_tex_gen;
 volatile uint32_t gl_tex_del;
+#ifdef RT32_METAL_GROUPS
+// Generated wrappers trace before gl_enter. Take the same context lock for
+// a drain, and never carry the lock back across guest code.
+void rt32_flush_group(void) {
+    if (!rt32_group_size)
+        return;
+    gl_ctx_lock();
+    rt32_finish_group_locked();
+    gl_ctx_unlock();
+}
+#endif
+
 void gl_trace(const char *name) {
+#ifdef RT32_METAL_GROUPS
+    if (rt32_group_size && strcmp(name, "glDrawElementsBaseVertex"))
+        rt32_flush_group();
+#endif
     gl_cur_name = name;
     if (__builtin_expect(clamp_r11, 1)) {
         if (clamp_r11 < 0)
@@ -671,6 +687,13 @@ void rt32_indexed_draw(CPU *c) {
         if (preview)
             rt32_live_draw(frame, draw, mode, count, type, offset, base);
     }
+#ifdef RT32_METAL_GROUPS
+    if (action == RT32_DEFERRED_DRAW)
+        return;
+    // A rejected indexed draw is also a barrier, even with an identical GL entry point.
+    if (rt32_group_size)
+        rt32_finish_group_locked();
+#endif
     if (action != RT32_REPLACED_DRAW)
         glDrawElementsBaseVertex(mode, count, type, gl_ptr_element(offset), base);
     if (action == RT32_COMPARE_DRAW)
@@ -736,6 +759,7 @@ void I__glGetString(CPU *c) {
 
 // glShaderSource(shader, count, const char **strings, const GLint *lengths): array of guest pointers
 void I__glShaderSource(CPU *c) {
+    rt32_flush_group();
     GLsizei count = (GLsizei)ARG(1);
     const char **strings = calloc(count ? count : 1, sizeof *strings);
     for (GLsizei i = 0; i < count; i++)
@@ -1441,6 +1465,7 @@ void I__CGLGetParameter(CPU *c) {
     RET(error);
 }
 void I__CGLSetParameter(CPU *c) {
+    rt32_flush_group();
     GLint value = ARG(2) ? (GLint)rd32(ARG(2)) : 0;
     RET(CGLSetParameter(CGLGetCurrentContext(), (CGLContextParameter)ARG(1), &value));
 }
@@ -1956,10 +1981,12 @@ static GLsync sync_of(uint32_t handle) {
     return handle && handle < 4096 ? syncs[handle] : NULL;
 }
 void I__glFenceSync(CPU *c) {
+    rt32_flush_group();
     GLsync sync = glFenceSync((GLenum)ARG(0), (GLbitfield)ARG(1));
     RET(sync ? sync_new_handle(sync) : 0);
 }
 void I__glDeleteSync(CPU *c) {
+    rt32_flush_group();
     GLsync sync = sync_of(ARG(0));
     if (sync) {
         glDeleteSync(sync);
@@ -1967,11 +1994,13 @@ void I__glDeleteSync(CPU *c) {
     }
 }
 void I__glClientWaitSync(CPU *c) {   // (sync, flags, GLuint64 timeout = 2 slots)
+    rt32_flush_group();
     GLsync sync = sync_of(ARG(0));
     uint64_t timeout = (uint64_t)ARG(2) | ((uint64_t)ARG(3) << 32);
     RET(sync ? glClientWaitSync(sync, (GLbitfield)ARG(1), timeout) : GL_ALREADY_SIGNALED);
 }
 void I__glWaitSync(CPU *c) {
+    rt32_flush_group();
     GLsync sync = sync_of(ARG(0));
     if (sync)
         glWaitSync(sync, (GLbitfield)ARG(1), GL_TIMEOUT_IGNORED);
@@ -2233,12 +2262,14 @@ void I__glValidateProgram(CPU *c) {
 volatile uint64_t rt_hitch_shader_ticks;
 volatile uint32_t rt_hitch_shader_n;
 void I__glCompileShader(CPU *c) {
+    rt32_flush_group();
     uint64_t start = host_uptime_ticks();
     glCompileShader_impl(c);
     rt_hitch_shader_ticks += host_uptime_ticks() - start;
     rt_hitch_shader_n++;
 }
 void I__glLinkProgram(CPU *c) {
+    rt32_flush_group();
     uint64_t start = host_uptime_ticks();
     glLinkProgram_impl(c);
     rt_hitch_shader_ticks += host_uptime_ticks() - start;

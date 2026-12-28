@@ -3,6 +3,7 @@
 #include "rt.h"
 #include "tables.h"
 #include "game32.h"
+#include "metal_live.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -2628,6 +2629,7 @@ void I__CGLCreateContext(CPU *c) {   // the host's context is already current
 void *host_cgl_context(void);
 // guest handle 1 == the host's context; bind it on this thread (the render thread)
 void I__CGLSetCurrentContext(CPU *c) {
+    rt32_flush_group();
     extern void host_note_gl_bind(void);
     if (ARG(0))
         host_note_gl_bind();
@@ -2638,6 +2640,7 @@ void I__CGLSetCurrentContext(CPU *c) {
     RET(err);
 }
 void I__CGLDestroyContext(CPU *c) {
+    rt32_flush_group();
     RET(0);
 }
 void I__CGLEnable(CPU *c) {

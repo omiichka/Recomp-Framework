@@ -164,6 +164,66 @@ static BOOL pass_copy(GLuint source, GLuint destination, int w, int h) {
     return ready && glGetError() == GL_NO_ERROR;
 }
 
+#ifdef RT32_METAL_GROUPS
+// The IOSurface remains the exchange point. A private target never aliases
+// GL storage and can be reused after the synchronous bridge completes.
+static id<MTLTexture> pass_private_color;
+
+static BOOL private_target_requested(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *option = getenv("RT32_METAL_PRIVATE");
+        enabled = option && !strcmp(option, "1");
+    }
+    return enabled;
+}
+
+static id<MTLTexture> private_target(id<MTLTexture> surface) {
+    if (pass_private_color && pass_private_color.device == surface.device &&
+        pass_private_color.width == surface.width && pass_private_color.height == surface.height &&
+        pass_private_color.pixelFormat == surface.pixelFormat)
+        return pass_private_color;
+
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:surface.pixelFormat
+                                                                                  width:surface.width
+                                                                                 height:surface.height
+                                                                              mipmapped:NO];
+    desc.storageMode = MTLStorageModePrivate;
+    desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    pass_private_color = [surface.device newTextureWithDescriptor:desc];
+    pass_private_color.label = @"mac32 pass color";
+    return pass_private_color;
+}
+
+static BOOL copy_pass_color(id<MTLCommandBuffer> commands, id<MTLTexture> from, id<MTLTexture> to) {
+    id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+    if (!blit)
+        return NO;
+    MTLOrigin origin = MTLOriginMake(0, 0, 0);
+    MTLSize size = MTLSizeMake(from.width, from.height, 1);
+    [blit copyFromTexture:from sourceSlice:0 sourceLevel:0 sourceOrigin:origin sourceSize:size
+                toTexture:to destinationSlice:0 destinationLevel:0 destinationOrigin:origin];
+    [blit endEncoding];
+    return YES;
+}
+#endif
+
+static BOOL encode_pass_color(id<MTLCommandBuffer> commands, NSDictionary *packet) {
+#ifdef RT32_METAL_GROUPS
+    if (private_target_requested()) {
+        id<MTLTexture> target = private_target(pass_color);
+        // Leave the guest FBO untouched if allocation or encoding fails.
+        // The first blit preserves pixels outside the triangles.
+        if (!target || !copy_pass_color(commands, pass_color, target))
+            return NO;
+        if (!rt32_encode_color(commands, packet, target))
+            return NO;
+        return copy_pass_color(commands, target, pass_color);
+    }
+#endif
+    return rt32_encode_color(commands, packet, pass_color);
+}
+
 int rt32_pass_bridge(NSDictionary *packet, BOOL compare) {
     int w = [packet[@"width"] intValue];
     int h = [packet[@"height"] intValue];
@@ -173,7 +233,7 @@ int rt32_pass_bridge(NSDictionary *packet, BOOL compare) {
     // The two APIs share storage but have no common fence. Never submit the dependent GPU work early.
     glFinish();
     id<MTLCommandBuffer> commands = [pass_queue commandBuffer];
-    if (!rt32_encode_color(commands, packet, pass_color))
+    if (!encode_pass_color(commands, packet))
         return RT32_GL_DRAW;
     [commands commit];
     [commands waitUntilCompleted];

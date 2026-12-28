@@ -144,7 +144,8 @@ void rt32_export_program(unsigned int program, const char *directory) {
 
 // A one-draw snapshot. Never bind a guest buffer as GL_ARRAY_BUFFER or GL_ELEMENT_ARRAY_BUFFER here.
 // The copy target lets us leave the game's VAO and uniform binding points alone.
-static NSData *buffer_slice(GLuint buffer, uint64_t start, uint64_t length) {
+static NSData *read_window(GLuint buffer, uint64_t start, uint64_t length,
+                           NSMutableDictionary *window, NSUInteger *delta) {
     if (!buffer || !length || length > (32u << 20))
         return nil;
     glBindBuffer(GL_COPY_READ_BUFFER, buffer);
@@ -154,9 +155,37 @@ static NSData *buffer_slice(GLuint buffer, uint64_t start, uint64_t length) {
     glGetBufferParameteriv(GL_COPY_READ_BUFFER, GL_BUFFER_MAPPED, &mapped);
     if (mapped || bytes <= 0 || start >= (uint64_t)bytes || length > (uint64_t)bytes - start)
         return nil;
-    NSMutableData *copy = [NSMutableData dataWithLength:(NSUInteger)length];
-    glGetBufferSubData(GL_COPY_READ_BUFFER, (GLintptr)start, (GLsizeiptr)length, copy.mutableBytes);
+    uint64_t begin = start;
+    uint64_t end = start + length;
+    if (window) {
+        // Adjacent attributes often refer to the same interleaved records.
+        // Keep only one read, scoped to this snapshot so GL names can be reused.
+        NSData *prior = window[@"data"];
+        uint64_t origin = [window[@"begin"] unsignedLongLongValue];
+        if (prior && [window[@"buffer"] unsignedIntValue] == buffer && start >= origin &&
+            end - origin <= prior.length) {
+            *delta = (NSUInteger)(start - origin);
+            return prior;
+        }
+        // Include neighboring fields even if reflection lists the last one first.
+        if (length <= (8u << 20)) {
+            begin = start > 256 ? start - 256 : 0;
+            end = MIN(end + 256, (uint64_t)bytes);
+        }
+        *delta = (NSUInteger)(start - begin);
+    }
+    NSMutableData *copy = [NSMutableData dataWithLength:(NSUInteger)(end - begin)];
+    glGetBufferSubData(GL_COPY_READ_BUFFER, (GLintptr)begin, (GLsizeiptr)copy.length, copy.mutableBytes);
+    if (window) {
+        window[@"begin"] = @(begin);
+        window[@"buffer"] = @(buffer);
+        window[@"data"] = copy;
+    }
     return copy;
+}
+
+static NSData *buffer_slice(GLuint buffer, uint64_t start, uint64_t length) {
+    return read_window(buffer, start, length, nil, NULL);
 }
 
 // A compact local index space keeps a small draw from pulling in the entire streaming ring buffer.
@@ -185,8 +214,10 @@ static NSData *mesh_indices(int count, GLenum type, GLuint offset, GLint base, G
     }
     if (high - low >= 1000000)
         return nil;
-    for (int i = 0; i < count; i++)
-        indices[i] -= low;
+    if (low) {
+        for (int i = 0; i < count; i++)
+            indices[i] -= low;
+    }
     *first = low;
     *vertices = high - low + 1;
     return output;
@@ -212,7 +243,8 @@ static GLint vertex_parameter(GLuint index, GLenum parameter) {
     return value;
 }
 
-static NSDictionary *vertex_stream(GLuint index, GLuint first, GLuint vertices, NSUInteger *budget, BOOL binary) {
+static NSDictionary *read_vertex_stream(GLuint index, GLuint first, GLuint vertices, NSUInteger *budget,
+                                        BOOL binary, NSMutableDictionary *window) {
     GLint buffer = vertex_parameter(index, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING);
     GLint type = vertex_parameter(index, GL_VERTEX_ATTRIB_ARRAY_TYPE);
     GLint size = vertex_parameter(index, GL_VERTEX_ATTRIB_ARRAY_SIZE);
@@ -229,17 +261,27 @@ static NSDictionary *vertex_stream(GLuint index, GLuint first, GLuint vertices, 
     uint64_t bytes = (uint64_t)(vertices - 1) * stride + width;
     if (offset > UINT64_MAX - skip || (uint64_t)width * vertices > *budget)
         return nil;
-    NSData *source = buffer_slice(buffer, offset + skip, bytes);
+    NSUInteger delta = 0;
+    NSData *source = read_window(buffer, offset + skip, bytes, stride == width ? nil : window, &delta);
     if (!source)
         return nil;
-    NSMutableData *packed = [NSMutableData dataWithLength:(NSUInteger)width * vertices];
-    for (GLuint i = 0; i < vertices; i++)
-        memcpy((uint8_t *)packed.mutableBytes + i * width, (const uint8_t *)source.bytes + (size_t)i * stride, width);
+    NSData *packed = source;
+    if (stride != width || source.length != (NSUInteger)width * vertices) {
+        NSMutableData *compact = [NSMutableData dataWithLength:(NSUInteger)width * vertices];
+        for (GLuint i = 0; i < vertices; i++)
+            memcpy((uint8_t *)compact.mutableBytes + (NSUInteger)i * width,
+                   (const uint8_t *)source.bytes + delta + (size_t)i * stride, width);
+        packed = compact;
+    }
     *budget -= packed.length;
     return @{@"location": @(index), @"type": @(type), @"components": @(size),
              @"normalized": @(vertex_parameter(index, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED)),
              @"integer": @(vertex_parameter(index, GL_VERTEX_ATTRIB_ARRAY_INTEGER)),
              @"data": binary ? packed : (id)[packed base64EncodedStringWithOptions:0]};
+}
+
+static NSDictionary *vertex_stream(GLuint index, GLuint first, GLuint vertices, NSUInteger *budget, BOOL binary) {
+    return read_vertex_stream(index, first, vertices, budget, binary, nil);
 }
 
 static NSArray *uniform_blocks(GLuint program, BOOL binary) {
@@ -576,7 +618,8 @@ void rt32_live_link(unsigned program, int linked) {
     }
 }
 
-static NSDictionary *live_snapshot(GLuint program, int count, GLenum type, GLuint offset, GLint base) {
+static NSDictionary *snapshot_with_window(GLuint program, int count, GLenum type, GLuint offset, GLint base,
+                                          NSMutableDictionary *window) {
     GLuint first = 0;
     GLuint vertices = 0;
     NSData *indices = mesh_indices(count, type, offset, base, &first, &vertices);
@@ -601,7 +644,7 @@ static NSDictionary *live_snapshot(GLuint program, int count, GLenum type, GLuin
         if (live_wire && (vertex_parameter(location, GL_VERTEX_ATTRIB_ARRAY_TYPE) != GL_FLOAT ||
                           vertex_parameter(location, GL_VERTEX_ATTRIB_ARRAY_SIZE) < 3))
             return nil;
-        NSDictionary *stream = vertex_stream(location, first, vertices, &budget, YES);
+        NSDictionary *stream = read_vertex_stream(location, first, vertices, &budget, YES, window);
         if (!stream)
             return nil;
         streams[input[@"location"]] = stream;
@@ -622,6 +665,10 @@ static NSDictionary *live_snapshot(GLuint program, int count, GLenum type, GLuin
         }
     }
     return packet;
+}
+
+static NSDictionary *live_snapshot(GLuint program, int count, GLenum type, GLuint offset, GLint base) {
+    return snapshot_with_window(program, count, type, offset, base, nil);
 }
 
 void rt32_live_draw(unsigned frame, unsigned draw, unsigned mode, int count,
@@ -691,12 +738,160 @@ static BOOL pass_packet_ready(NSDictionary *packet) {
     return YES;
 }
 
+#ifdef RT32_METAL_GROUPS
+// Only the render thread that owns the GL context can issue or drain a run.
+// Keep guest offsets, never guest pointers or an open Metal encoder.
+enum { group_max_draws = 8 };
+typedef struct {
+    unsigned frame;
+    unsigned first_draw;
+    GLuint program;
+    GLenum type;
+    GLuint offset;
+    GLint base;
+    unsigned width;
+    unsigned total;
+    unsigned counts[group_max_draws];
+} IndexedGroup;
+
+static _Thread_local IndexedGroup indexed_group;
+_Thread_local unsigned rt32_group_size;
+static unsigned group_limit;
+
+static unsigned group_index_width(GLenum type) {
+    switch (type) {
+        case GL_UNSIGNED_BYTE: return 1;
+        case GL_UNSIGNED_SHORT: return 2;
+        case GL_UNSIGNED_INT: return 4;
+        default: return 0;
+    }
+}
+
+static unsigned configured_group_limit(unsigned budget) {
+    if (budget < 2 || live_number || getenv("RT32_GL_SAMPLES") || getenv("RT32_CLAMP_R11") ||
+        getenv("RT32_TRACE_GL") || getenv("RT32_GL_CHECK"))
+        return 0;
+    unsigned requested = live_option("RT32_METAL_BATCH", 0, group_max_draws);
+    return requested >= 2 ? MIN(requested, budget) : 0;
+}
+
+static BOOL group_input_ready(GLuint program) {
+    GLint elements = 0;
+    glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &elements);
+    if (!elements)
+        return NO;
+    // Transform feedback could write a buffer consumed by a later member.
+    GLint varyings = 0;
+    glGetProgramiv(program, GL_TRANSFORM_FEEDBACK_VARYINGS, &varyings);
+    if (varyings)
+        return NO;
+    // Rebasing a whole range must not change shader-visible vertex numbers.
+    return ![live_definition[@"scene.vert.metal"] containsString:@"[[vertex_id]]"] &&
+           ![live_definition[@"linked.vert"] containsString:@"gl_VertexID"];
+}
+
+static BOOL encode_group(const IndexedGroup *group, unsigned draws) {
+    GLint previous = 0;
+    glGetIntegerv(GL_COPY_READ_BUFFER, &previous);
+    // Contiguous indices and an unchanged base let us read one common vertex
+    // range, one set of blocks and one material for all member draws.
+    NSMutableDictionary *window = [NSMutableDictionary dictionary];
+    NSDictionary *snapshot = snapshot_with_window(group->program, (int)group->total, group->type,
+                                                 group->offset, group->base, window);
+    NSMutableDictionary *packet = [snapshot mutableCopy];
+    glBindBuffer(GL_COPY_READ_BUFFER, (GLuint)previous);
+    if (!pass_packet_ready(packet))
+        return NO;
+    if (draws > 1) {
+        NSMutableArray *ranges = [NSMutableArray arrayWithCapacity:draws];
+        for (unsigned i = 0; i < draws; i++)
+            [ranges addObject:@(group->counts[i])];
+        packet[@"indexCounts"] = ranges;
+    }
+    return rt32_pass_bridge(packet, NO) == RT32_REPLACED_DRAW;
+}
+
+static void replay_group(const IndexedGroup *group, unsigned draws) {
+    uintptr_t offset = group->offset;
+    for (unsigned i = 0; i < draws; i++) {
+        glDrawElementsBaseVertex(GL_TRIANGLES, (GLsizei)group->counts[i], group->type,
+                                 (const void *)offset, group->base);
+        offset += (uintptr_t)group->counts[i] * group->width;
+    }
+}
+
+void rt32_finish_group_locked(void) {
+    unsigned draws = rt32_group_size;
+    if (!draws)
+        return;
+    IndexedGroup group = indexed_group;
+    rt32_group_size = 0;
+    @autoreleasepool {
+        extern volatile int host_mfx_off;
+        BOOL replaced = !host_mfx_off && encode_group(&group, draws);
+        if (!replaced)
+            replay_group(&group, draws);
+        static unsigned groups;
+        static unsigned batched;
+        static unsigned replayed;
+        groups++;
+        if (replaced && draws > 1)
+            batched += draws;
+        if (!replaced)
+            replayed += draws;
+        if (groups == 1 || groups % 120 == 0)
+            fprintf(stderr, "[metal-group] frame %u draw %u: %u groups, %u draws batched, %u GL replays\n",
+                    group.frame, group.first_draw, groups, batched, replayed);
+    }
+}
+
+static BOOL group_can_append(unsigned frame, unsigned draw, GLuint program, GLenum type,
+                             GLuint offset, GLint base, unsigned count) {
+    const IndexedGroup *group = &indexed_group;
+    uint64_t next_offset = (uint64_t)group->offset + (uint64_t)group->total * group->width;
+    return group->frame == frame && group->first_draw + rt32_group_size == draw &&
+           group->program == program && group->type == type && group->base == base &&
+           next_offset == offset && count <= 393216u - group->total;
+}
+
+static BOOL enqueue_group(unsigned frame, unsigned draw, GLuint program, GLenum type, GLuint offset,
+                          GLint base, unsigned count, BOOL last_attempt) {
+    unsigned width = group_index_width(type);
+    if (!width || offset % width || (uint64_t)offset + (uint64_t)count * width > UINT32_MAX)
+        return NO;
+    if (rt32_group_size && !group_can_append(frame, draw, program, type, offset, base, count))
+        rt32_finish_group_locked();
+    if (!rt32_group_size) {
+        if (!group_input_ready(program))
+            return NO;
+        indexed_group = (IndexedGroup){
+            .frame = frame,
+            .first_draw = draw,
+            .program = program,
+            .type = type,
+            .offset = offset,
+            .base = base,
+            .width = width,
+        };
+    }
+    indexed_group.counts[rt32_group_size] = count;
+    indexed_group.total += count;
+    rt32_group_size++;
+    if (rt32_group_size == group_limit || last_attempt)
+        rt32_finish_group_locked();
+    return YES;
+}
+#endif
+
 int rt32_route_draw(unsigned frame, unsigned draw, unsigned mode, int count,
                     unsigned type, unsigned offset, int base) {
     static BOOL configured;
     static BOOL compare;
     static BOOL replace;
     static unsigned next;
+    static unsigned replace_limit = 1;
+    static unsigned attempt_frame;
+    static unsigned attempts;
     static unsigned accepted;
     static unsigned fallback;
     static unsigned matched;
@@ -711,6 +906,13 @@ int rt32_route_draw(unsigned frame, unsigned draw, unsigned mode, int count,
         pass_capture = !strcmp(route, "capture");
         compare = !strcmp(route, "compare");
         replace = !strcmp(route, "replace");
+        if (replace) {
+            unsigned limit = live_option("RT32_METAL_DRAWS", 1, 8);
+            replace_limit = limit ? limit : 1;
+#ifdef RT32_METAL_GROUPS
+            group_limit = configured_group_limit(replace_limit);
+#endif
+        }
         if (pass_capture) {
             const char *spec = getenv("RT32_METAL_DRAW");
             if (!spec || !getenv("RT32_METAL_EXPORT") || sscanf(spec, "%u:%u", &start, &number) < 1 || !start) {
@@ -726,6 +928,7 @@ int rt32_route_draw(unsigned frame, unsigned draw, unsigned mode, int count,
             fprintf(stderr, "[metal-pass] %s enabled for eligible indexed triangle lists\n", route);
     }
     if ((!pass_capture && !compare && !replace) || pass_captured || host_mfx_off || frame < start ||
+        (replace && frame == attempt_frame && attempts >= replace_limit) ||
         frame < next || mode != GL_TRIANGLES || count < 3 || count > 393216 || count % 3 ||
         (pass_capture ? (number && draw != number) : (live_number && draw != live_number)))
         return RT32_GL_DRAW;
@@ -752,7 +955,24 @@ int rt32_route_draw(unsigned frame, unsigned draw, unsigned mode, int count,
         }
 
         // A failed attempt also consumes the budget. Never read every vertex buffer in a busy frame.
-        next = frame + (compare ? live_interval : 1);
+        if (compare) {
+            next = frame + live_interval;
+        } else {
+            if (frame != attempt_frame) {
+                attempt_frame = frame;
+                attempts = 0;
+            }
+            attempts++;
+        }
+#ifdef RT32_METAL_GROUPS
+        if (replace && group_limit) {
+            if (enqueue_group(frame, draw, (GLuint)program, type, offset, base, (unsigned)count,
+                              attempts == replace_limit))
+                return RT32_DEFERRED_DRAW;
+            // Keep the earlier draw ahead of a non-batchable immediate replacement.
+            rt32_finish_group_locked();
+        }
+#endif
         GLint previous = 0;
         glGetIntegerv(GL_COPY_READ_BUFFER, &previous);
         NSDictionary *packet = live_snapshot(program, count, type, offset, base);
