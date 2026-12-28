@@ -88,11 +88,32 @@ static BOOL pass_compare_func(GLint token, MTLCompareFunction *result) {
     return YES;
 }
 
+static BOOL stencil_operation(GLint token, MTLStencilOperation *operation) {
+    switch (token) {
+        case GL_KEEP: *operation = MTLStencilOperationKeep; break;
+        case GL_ZERO: *operation = MTLStencilOperationZero; break;
+        case GL_REPLACE: *operation = MTLStencilOperationReplace; break;
+        case GL_INCR: *operation = MTLStencilOperationIncrementClamp; break;
+        case GL_DECR: *operation = MTLStencilOperationDecrementClamp; break;
+        case GL_INVERT: *operation = MTLStencilOperationInvert; break;
+        case GL_INCR_WRAP: *operation = MTLStencilOperationIncrementWrap; break;
+        case GL_DECR_WRAP: *operation = MTLStencilOperationDecrementWrap; break;
+        default: return NO;
+    }
+    return YES;
+}
+
 static BOOL stencil_face(BOOL back, RT32StencilFace *face) {
-    if ((pass_value(back ? GL_STENCIL_BACK_WRITEMASK : GL_STENCIL_WRITEMASK) & 255) &&
-        (pass_value(back ? GL_STENCIL_BACK_FAIL : GL_STENCIL_FAIL) != GL_KEEP ||
-         pass_value(back ? GL_STENCIL_BACK_PASS_DEPTH_FAIL : GL_STENCIL_PASS_DEPTH_FAIL) != GL_KEEP ||
-         pass_value(back ? GL_STENCIL_BACK_PASS_DEPTH_PASS : GL_STENCIL_PASS_DEPTH_PASS) != GL_KEEP))
+    if (!stencil_operation(pass_value(back ? GL_STENCIL_BACK_FAIL : GL_STENCIL_FAIL), &face->fail) ||
+        !stencil_operation(pass_value(back ? GL_STENCIL_BACK_PASS_DEPTH_FAIL : GL_STENCIL_PASS_DEPTH_FAIL),
+                           &face->depthFail) ||
+        !stencil_operation(pass_value(back ? GL_STENCIL_BACK_PASS_DEPTH_PASS : GL_STENCIL_PASS_DEPTH_PASS),
+                           &face->pass))
+        return NO;
+    if (face->fail != MTLStencilOperationKeep || face->depthFail != MTLStencilOperationKeep ||
+        face->pass != MTLStencilOperationKeep)
+        face->writeMask = pass_value(back ? GL_STENCIL_BACK_WRITEMASK : GL_STENCIL_WRITEMASK) & 255;
+    if (face->writeMask && !rt32_plane_updates())
         return NO;
     face->readMask = pass_value(back ? GL_STENCIL_BACK_VALUE_MASK : GL_STENCIL_VALUE_MASK) & 255;
     face->reference = pass_value(back ? GL_STENCIL_BACK_REF : GL_STENCIL_REF) & 255;
@@ -105,13 +126,46 @@ static GLint pass_bits(GLenum attachment, GLenum parameter) {
     return bits;
 }
 
+// A viewport can be larger than its framebuffer. An off-edge read would
+// leave undefined bytes in the depth/stencil upload and invalidate comparison.
+static BOOL plane_covers(GLenum attachment, GLint width, GLint height) {
+    GLint kind = pass_bits(attachment, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE);
+    GLint name = pass_bits(attachment, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME);
+    GLint w = 0;
+    GLint h = 0;
+    if (!name)
+        return NO;
+    if (kind == GL_RENDERBUFFER) {
+        GLint old = pass_value(GL_RENDERBUFFER_BINDING);
+        if (!glIsRenderbuffer((GLuint)name))
+            return NO;
+        glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)name);
+        glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, &w);
+        glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT, &h);
+        glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)old);
+    } else if (kind == GL_TEXTURE) {
+        if (!glIsTexture((GLuint)name) || pass_bits(attachment, GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE))
+            return NO;
+        GLint level = pass_bits(attachment, GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL);
+        GLint old = pass_value(GL_TEXTURE_BINDING_2D);
+        glBindTexture(GL_TEXTURE_2D, (GLuint)name);
+        if (pass_value(GL_TEXTURE_BINDING_2D) == name) {
+            glGetTexLevelParameteriv(GL_TEXTURE_2D, level, GL_TEXTURE_WIDTH, &w);
+            glGetTexLevelParameteriv(GL_TEXTURE_2D, level, GL_TEXTURE_HEIGHT, &h);
+        }
+        glBindTexture(GL_TEXTURE_2D, (GLuint)old);
+    }
+    return glGetError() == GL_NO_ERROR && w >= width && h >= height;
+}
+
 static BOOL capture_tests(RT32DrawState *state) {
     state->depth = glIsEnabled(GL_DEPTH_TEST);
     state->stencil = glIsEnabled(GL_STENCIL_TEST);
     if (state->depth) {
         GLfloat range[2];
         glGetFloatv(GL_DEPTH_RANGE, range);
-        if (pass_value(GL_DEPTH_WRITEMASK) || range[0] != 0 || range[1] != 1 ||
+        state->depthWrite = pass_value(GL_DEPTH_WRITEMASK) != 0;
+        if ((state->depthWrite && !rt32_plane_updates()) || range[0] != 0 || range[1] != 1 ||
             !pass_bits(GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE) ||
             !pass_compare_func(pass_value(GL_DEPTH_FUNC), &state->depthCompare))
             return NO;
@@ -171,7 +225,13 @@ static NSDictionary *packet_with_state(NSDictionary *packet, GLuint fb, int widt
     RT32DrawState state = {0};
     if (!capture_blend(&state) || !capture_raster(&state, width, height) || !capture_tests(&state))
         return nil;
+    if (!plane_covers(GL_COLOR_ATTACHMENT0, width, height) ||
+        (state.depth && !plane_covers(GL_DEPTH_ATTACHMENT, width, height)) ||
+        (state.stencil && !plane_covers(GL_STENCIL_ATTACHMENT, width, height)))
+        return nil;
     NSMutableDictionary *result = [packet mutableCopy];
+    if (state.depthWrite || state.front.writeMask || state.back.writeMask)
+        result[@"updatePlanes"] = @YES;
     result[@"drawState"] = [NSData dataWithBytes:&state length:sizeof state];
     if (state.depth) {
         result[@"depthPlane"] = capture_plane(fb, width, height, YES);

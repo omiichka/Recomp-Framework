@@ -22,9 +22,20 @@ static GLint pass_attachment(GLenum key) {
 
 #import "metal_state.h"
 #include "metal_capture_state.inc"
+#include "metal_guard.inc"
 
 int rt32_pass_eligible(void) {
     extern volatile int gl_samples_active;
+    if (rt32_extended_state()) {
+        GLint program = pass_value(GL_CURRENT_PROGRAM);
+        GLint varyings = 0;
+        if (!program || glIsEnabled(GL_SAMPLE_ALPHA_TO_COVERAGE) ||
+            glIsEnabled(GL_SAMPLE_ALPHA_TO_ONE) || glIsEnabled(GL_SAMPLE_COVERAGE))
+            return 0;
+        glGetProgramiv((GLuint)program, GL_TRANSFORM_FEEDBACK_VARYINGS, &varyings);
+        if (varyings)
+            return 0;
+    }
     if (gl_samples_active || !pass_value(GL_DRAW_FRAMEBUFFER_BINDING) ||
         pass_value(GL_DRAW_BUFFER0) != GL_COLOR_ATTACHMENT0 || pass_value(GL_SAMPLE_BUFFERS))
         return 0;
@@ -45,6 +56,11 @@ int rt32_pass_eligible(void) {
     GLint major = pass_value(GL_MAJOR_VERSION);
     GLint minor = pass_value(GL_MINOR_VERSION);
     if (major > 3 || (major == 3 && minor >= 3)) {
+        if (extended) {
+            glGetQueryiv(GL_TIME_ELAPSED, GL_CURRENT_QUERY, &query);
+            if (query)
+                return 0;
+        }
         glGetQueryiv(GL_ANY_SAMPLES_PASSED, GL_CURRENT_QUERY, &query);
         if (query)
             return 0;
@@ -272,6 +288,13 @@ int rt32_pass_bridge(NSDictionary *packet, BOOL compare) {
         if (!packet)
             return RT32_GL_DRAW;
     }
+    guard_pending = nil;
+    if (!compare && rt32_guard_enabled()) {
+        int decision = guard_decision(packet);
+        if (decision < 0)
+            return RT32_GL_DRAW;
+        compare = decision > 0;
+    }
     if (!pass_storage(w, h) || !pass_copy(original, pass_fb, w, h))
         return RT32_GL_DRAW;
     // The two APIs share storage but have no common fence. Never submit the dependent GPU work early.
@@ -286,11 +309,15 @@ int rt32_pass_bridge(NSDictionary *packet, BOOL compare) {
     if (compare) {
         pass_original = original;
         pass_before = pass_pixels(original, w, h);
+        if (!pass_before)
+            guard_result(NO, 0, 0);
         return pass_before ? RT32_COMPARE_DRAW : RT32_GL_DRAW;
     }
     if (!pass_copy(pass_fb, original, w, h))
         return RT32_GL_DRAW;
 #ifdef RT32_METAL_GROUPS
+    if ([packet[@"updatePlanes"] boolValue])
+        return RT32_UPDATE_PLANES;
     if (direct_requested() && private_target_requested())
         rt32_present_source_fbo = original;
 #endif
@@ -306,6 +333,7 @@ void rt32_compare_after_draw(unsigned frame, unsigned draw) {
         NSData *gl = pass_pixels(pass_original, w, h);
         NSData *metal = pass_pixels(pass_fb, w, h);
         if (!before || !gl || !metal) {
+            guard_result(NO, 0, 0);
             fprintf(stderr, "[metal-pass] readback failed at frame %u draw %u\n", frame, draw);
             return;
         }
@@ -329,6 +357,7 @@ void rt32_compare_after_draw(unsigned frame, unsigned draw) {
                 worst = MAX(worst, error);
             }
         }
+        guard_result(YES, affected, different);
         fprintf(stderr, "[metal-pass] frame %u draw %u: %u affected pixels, %u differ by >2/255, max %u/255\n",
                 frame, draw, affected, different, worst);
     }

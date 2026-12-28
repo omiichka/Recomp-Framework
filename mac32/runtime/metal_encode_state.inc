@@ -11,11 +11,14 @@ static void apply_color(MTLRenderPipelineColorAttachmentDescriptor *attachment, 
     attachment.destinationAlphaBlendFactor = key->dstAlpha;
 }
 
-static MTLStencilDescriptor *readonly_face(RT32StencilFace face) {
+static MTLStencilDescriptor *metal_stencil_face(RT32StencilFace face) {
     MTLStencilDescriptor *desc = [MTLStencilDescriptor new];
     desc.stencilCompareFunction = face.compare;
     desc.readMask = face.readMask;
-    desc.writeMask = 0;
+    desc.writeMask = face.writeMask;
+    desc.stencilFailureOperation = face.fail;
+    desc.depthFailureOperation = face.depthFail;
+    desc.depthStencilPassOperation = face.pass;
     return desc;
 }
 
@@ -44,15 +47,15 @@ static id<MTLDepthStencilState> attach_tests(id<MTLCommandBuffer> commands, NSDi
         pass.depthAttachment.loadAction = MTLLoadActionLoad;
         pass.depthAttachment.storeAction = MTLStoreActionDontCare;
         desc.depthCompareFunction = state->depthCompare;
-        desc.depthWriteEnabled = NO;
+        desc.depthWriteEnabled = state->depthWrite;
     }
     if (state->stencil) {
         copy_plane(blit, packet[@"stencilPlane"], image, state->depth ? MTLBlitOptionStencilFromDepthStencil : 0);
         pass.stencilAttachment.texture = image;
         pass.stencilAttachment.loadAction = MTLLoadActionLoad;
         pass.stencilAttachment.storeAction = MTLStoreActionDontCare;
-        desc.frontFaceStencil = readonly_face(state->front);
-        desc.backFaceStencil = readonly_face(state->back);
+        desc.frontFaceStencil = metal_stencil_face(state->front);
+        desc.backFaceStencil = metal_stencil_face(state->back);
     }
     [blit endEncoding];
     return [current_device newDepthStencilStateWithDescriptor:desc];

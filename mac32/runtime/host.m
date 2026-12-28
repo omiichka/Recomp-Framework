@@ -1082,6 +1082,11 @@ void host_present(void) {
         fprintf(stderr, "[host] present #%d: %u GL calls, %u draws this frame, glGetError=0x%x\n", present,
                 gl_calls_frame, gl_draws_frame, error);
     time_frame(present);
+#ifdef RT32_METAL_GROUPS
+    rt32_pass_frame(present, gl_draws_frame, metal_presented_this_frame && metal_direct_active,
+                    metal_presented_this_frame && metal_spatial_active);
+    metal_presented_this_frame = 0;
+#endif
     gl_calls_frame = gl_draws_frame = 0;
     log_call_histogram(present);
     save_sampled_frame(present);

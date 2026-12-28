@@ -491,6 +491,7 @@ static NSDictionary *pipeline_for(NSString *layoutKey, MTLVertexDescriptor *layo
     id cached = pipelines[key];
     if (cached)
         return cached == NSNull.null ? nil : cached;
+    // Bound first-use compilation even when guest state changes every frame.
     if (pipelines.count >= 32)
         return nil;
     MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];

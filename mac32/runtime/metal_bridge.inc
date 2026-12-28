@@ -12,6 +12,7 @@ static _Atomic int metal_command_error;
 
 static _Atomic int metal_direct_active;
 static _Atomic int metal_spatial_active;
+static int metal_presented_this_frame;
 #ifdef RT32_METAL_GROUPS
 static id<MTLTexture> take_private_source(unsigned slot, int width, int height);
 #endif
@@ -181,6 +182,7 @@ int host_metal_blit(int sx0, int sy0, int sx1, int sy1, int dx0, int dy0, int dx
         metal_pending[slot] = commands;
         [commands commit];
         host_mfx_active = 0;
+        metal_presented_this_frame = 1;
         metal_direct_active = direct;
         metal_spatial_active = metal_presenter.usedMetalFX;
         metal_extent = ((uint64_t)out_w << 32) | (unsigned)out_h;

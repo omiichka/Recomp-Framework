@@ -615,10 +615,13 @@ static unsigned live_option(const char *name, unsigned fallback, unsigned maximu
     return *end || value > maximum ? fallback : (unsigned)value;
 }
 
+#include "metal_metrics.inc"
+
 static NSDictionary *read_program(NSString *dir) {
     NSData *json = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"bindings.json"]];
     NSDictionary *meta = json ? [NSJSONSerialization JSONObjectWithData:json options:0 error:NULL] : nil;
-    if (![meta isKindOfClass:NSDictionary.class] || ![meta[@"metal_binding_model"] isEqual:@"decoration"])
+    if (![meta isKindOfClass:NSDictionary.class] || ![meta[@"metal_binding_model"] isEqual:@"decoration"] ||
+        ![meta[@"vert"] isKindOfClass:NSDictionary.class] || ![meta[@"frag"] isKindOfClass:NSDictionary.class])
         return nil;
     NSMutableDictionary *settings = [meta mutableCopy];
     for (NSString *stage in @[@"vert", @"frag"]) {
@@ -628,7 +631,7 @@ static NSDictionary *read_program(NSString *dir) {
                                                  encoding:NSUTF8StringEncoding error:NULL];
         settings[source] = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:source]
                                                     encoding:NSUTF8StringEncoding error:NULL];
-        if (!settings[key] || !settings[source])
+        if (![settings[key] length] || ![settings[source] length])
             return nil;
     }
     settings[@"directory"] = dir;
@@ -647,6 +650,7 @@ static void add_program(NSString *dir) {
 static void live_configure(void) {
     const char *mode = getenv("RT32_PRESENT");
     const char *choice = getenv("RT32_METAL_LIVE");
+    configure_metrics();
     if (!mode || strcmp(mode, "metal") || !choice || !*choice)
         return;
     live_interval = MAX(1u, live_option("RT32_METAL_INTERVAL", 15, 600));
@@ -691,6 +695,8 @@ void rt32_live_link(unsigned program, int linked) {
         });
         if (!live_enabled || live_wire)
             return;
+        if (rt32_guard_enabled())
+            rt32_guard_relink(program);
         [live_programs removeObjectForKey:@(program)];
         [live_definitions removeObjectForKey:@(program)];
         if (!linked)
@@ -893,6 +899,8 @@ static unsigned group_index_width(GLenum type) {
 }
 
 static unsigned configured_group_limit(unsigned budget) {
+    if (rt32_plane_updates() || rt32_guard_enabled())
+        return 0;
     if (budget < 2 || live_number || getenv("RT32_GL_SAMPLES") || getenv("RT32_CLAMP_R11") ||
         getenv("RT32_TRACE_GL") || getenv("RT32_GL_CHECK"))
         return 0;
@@ -954,7 +962,14 @@ void rt32_finish_group_locked(void) {
     rt32_group_size = 0;
     @autoreleasepool {
         extern volatile int host_mfx_off;
+        uint64_t start = begin_pass_clock();
         BOOL replaced = !host_mfx_off && encode_group(&group, draws);
+        end_pass_clock(start);
+        stats.submitted += draws;
+        if (replaced)
+            stats.replaced += draws;
+        else
+            stats.rejected += draws;
         if (!replaced)
             replay_group(&group, draws);
         static unsigned groups;
@@ -1009,6 +1024,21 @@ static BOOL enqueue_group(unsigned frame, unsigned draw, GLuint program, GLenum 
 }
 #endif
 
+#ifdef RT32_METAL_GROUPS
+// Metal owns color for this call. Keep the guest depth/stencil attachment
+// coherent without rewriting the blended result or changing other draw masks.
+static void update_guest_planes(GLenum mode, int count, GLenum type, unsigned offset, int base) {
+    GLboolean mask[4];
+    glGetBooleani_v(GL_COLOR_WRITEMASK, 0, mask);
+    glColorMaski(0, GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    if (type == GL_NONE)
+        glDrawArrays(mode, base, count);
+    else
+        glDrawElementsBaseVertex(mode, count, type, (const void *)(uintptr_t)offset, base);
+    glColorMaski(0, mask[0], mask[1], mask[2], mask[3]);
+}
+#endif
+
 int rt32_route_draw(unsigned frame, unsigned draw, unsigned mode, int count,
                     unsigned type, unsigned offset, int base) {
     static BOOL configured;
@@ -1026,6 +1056,7 @@ int rt32_route_draw(unsigned frame, unsigned draw, unsigned mode, int count,
     extern volatile int host_mfx_off;
     if (!configured) {
         configured = YES;
+        configure_metrics();
         const char *route = getenv("RT32_METAL_PASS");
         if (!route)
             return RT32_GL_DRAW;
@@ -1059,6 +1090,10 @@ int rt32_route_draw(unsigned frame, unsigned draw, unsigned mode, int count,
         (pass_capture ? (number && draw != number) : (live_number && draw != live_number)))
         return RT32_GL_DRAW;
 
+    if (replace && cpu_budget_us && stats.cpu_ns >= (uint64_t)cpu_budget_us * 1000) {
+        stats.throttled++;
+        return RT32_GL_DRAW;
+    }
     @autoreleasepool {
         GLint program = 0;
         glGetIntegerv(GL_CURRENT_PROGRAM, &program);
@@ -1067,10 +1102,13 @@ int rt32_route_draw(unsigned frame, unsigned draw, unsigned mode, int count,
         if (pass_capture) {
             if (![pass_candidates containsObject:@(program)])
                 return RT32_GL_DRAW;
-        } else if (!pass_program_ready(program))
+        } else if (!pass_program_ready(program)) {
+            stats.unknown++;
             return RT32_GL_DRAW;
+        }
         matched++;
         if (!rt32_pass_eligible() || !pass_supported_inputs(program)) {
+            stats.unsupported++;
             if (matched == 1 || matched % 2000 == 0)
                 fprintf(stderr, "[metal-pass] frame %u draw %u: incompatible state or uniforms, keeping GL\n", frame, draw);
             return RT32_GL_DRAW;
@@ -1099,6 +1137,8 @@ int rt32_route_draw(unsigned frame, unsigned draw, unsigned mode, int count,
             rt32_finish_group_locked();
         }
 #endif
+        uint64_t clock_start = begin_pass_clock();
+        stats.submitted++;
         GLint previous = 0;
         glGetIntegerv(GL_COPY_READ_BUFFER, &previous);
         NSDictionary *packet = live_snapshot(program, count, type, offset, base);
@@ -1106,7 +1146,20 @@ int rt32_route_draw(unsigned frame, unsigned draw, unsigned mode, int count,
         int action = RT32_GL_DRAW;
         if (pass_packet_ready(packet))
             action = rt32_pass_bridge(packet, compare);
+#ifdef RT32_METAL_GROUPS
+        if (action == RT32_UPDATE_PLANES) {
+            stats.assisted++;
+            update_guest_planes(mode, count, type, offset, base);
+            action = RT32_REPLACED_DRAW;
+        }
+#endif
+        end_pass_clock(clock_start);
+        if (action == RT32_REPLACED_DRAW)
+            stats.replaced++;
+        if (action == RT32_COMPARE_DRAW)
+            stats.mirrored++;
         if (action == RT32_GL_DRAW) {
+            stats.rejected++;
             fallback++;
             if (fallback == 1 || fallback % 120 == 0)
                 fprintf(stderr, "[metal-pass] %u fallbacks, frame %u draw %u program %d\n", fallback, frame, draw, program);
@@ -1114,7 +1167,7 @@ int rt32_route_draw(unsigned frame, unsigned draw, unsigned mode, int count,
             accepted++;
             if (accepted == 1 || accepted % 120 == 0)
                 fprintf(stderr, "[metal-pass] %s frame %u draw %u program %d (%u accepted, %u fallbacks)\n",
-                        compare ? "mirrored" : "replaced", frame, draw, program, accepted, fallback);
+                        action == RT32_COMPARE_DRAW ? "mirrored" : "replaced", frame, draw, program, accepted, fallback);
         }
         return action;
     }

@@ -390,3 +390,59 @@ work or another source returns to the IOSurface ring. Only read selection
 and framebuffer binds can intervene. Metal source in the HUD identifies
 a direct handoff. The guest FBO is still kept current for subsequent GL
 reads. No switch removes the GL context or the guest's earlier passes.
+
+## Guarded replacement and frame diagnostics
+
+These options require a build with METAL_GROUPS=1. Start with a new BUILD
+directory. An example sequence from the framework root follows. GAME is
+the executable from that build. SESSION is an existing private directory
+of link captures from the same game build. Set both to absolute paths.
+Do not add generated or extracted materials to source control.
+
+```sh
+python3 mac32/tools/metal_programs.py "$SESSION" "$SESSION/msl-compact" --compact
+export RT32_PRESENT=metal RT32_METAL_LIVE="$SESSION/msl-compact"
+export RT32_METAL_STATE=1 RT32_METAL_STATS=1 RT32_METAL_CACHE_MB=32
+RT32_METAL_PASS=compare RT32_METAL_INTERVAL=30 "$GAME" 2>compare.log
+RT32_METAL_PASS=replace RT32_METAL_GUARD=1 RT32_METAL_DRAWS=2 "$GAME" 2>guarded.log
+python3 mac32/tools/metal_summary.py guarded.log --skip 120
+```
+
+With RT32_METAL_GUARD=1 and RT32_METAL_STATE=1, replace mode starts in
+comparison for each program, shader folder, state, vertex layout and
+viewport size. Three nonempty comparisons without differences above
+2/255 per channel qualify a key. After 119 replacements the next draw
+is compared again. A difference or a failed comparison readback keeps
+that key on GL until relink. No comparison promotes a different key.
+Up to 256 keys are tracked. Inputs and textures may still change, so
+this is a sampling safeguard, not a proof of correctness. Comparison
+keeps the original GL draw and incurs full viewport readbacks.
+
+RT32_METAL_PLANES=1 with extended state also accepts writable depth and
+stencil. Metal applies the tests and updates within one draw. To preserve
+the guest planes across calls, replace mode repeats that draw in GL with
+color writes masked at slot zero. Compare mode retains the full original
+draw. These assisted draws cost extra and are excluded from direct handoff.
+Neither guarded nor plane-update mode queues groups. Leave both disabled
+to measure grouping. Set RT32_METAL_BUDGET_US to a positive microsecond
+limit up to 100000 to decline more replacements after measured snapshot
+and bridge time reaches that amount in a frame. One in-flight draw can
+exceed it. The limit does not cover preflight, presentation or subsequent
+comparison reads.
+
+RT32_METAL_STATS=1 emits one line per host present. Use one log per run.
+interval_us measures host present spacing, not physical display refresh.
+pass_us measures CPU time including waits in the selected pass path.
+Draws counts the framework's GL draw counter. Submitted counts attempted
+members, replaced includes assisted, mirrored retains original GL, and
+rejected includes bridge failures. Unknown and unsupported are candidate
+counts after filtering, not totals for the whole engine. Throttled counts
+candidates skipped on the CPU budget. Direct and fx count frames using
+the indicated presentation paths. The summary reports percentiles and
+slow frames. An interval near 41.67 ms corresponds to about 24 fps.
+
+For visual review use the same scene, window size and camera with GL,
+compare, then guarded replacement. Include depth edges, transparent
+geometry, text, menus, postprocessing, resize and the F9 fallback.
+Compare runs are intentionally slow. Use separate runs for timing.
+No setting here provides a GL-free game renderer.

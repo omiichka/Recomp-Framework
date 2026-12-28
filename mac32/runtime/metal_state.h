@@ -17,6 +17,8 @@ typedef struct {
     MTLCompareFunction compare;
     uint32_t readMask;
     uint32_t reference;
+    uint32_t writeMask;
+    MTLStencilOperation fail, depthFail, pass;
 } RT32StencilFace;
 
 typedef struct {
@@ -25,7 +27,7 @@ typedef struct {
     MTLWinding winding;
     MTLCullMode cull;
     MTLScissorRect scissor;
-    BOOL depth, stencil;
+    BOOL depth, stencil, depthWrite;
     MTLCompareFunction depthCompare;
     RT32StencilFace front, back;
 } RT32DrawState;
@@ -42,3 +44,23 @@ static inline BOOL rt32_extended_state(void) {
     return NO;
 #endif
 }
+
+static inline BOOL rt32_plane_updates(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *value = getenv("RT32_METAL_PLANES");
+        enabled = rt32_extended_state() && value && !strcmp(value, "1");
+    }
+    return enabled;
+}
+
+static inline BOOL rt32_guard_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *value = getenv("RT32_METAL_GUARD");
+        enabled = rt32_extended_state() && value && !strcmp(value, "1");
+    }
+    return enabled;
+}
+
+void rt32_guard_relink(unsigned program);
