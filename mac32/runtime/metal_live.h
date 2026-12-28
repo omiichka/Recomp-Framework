@@ -11,6 +11,10 @@ enum { RT32_GL_DRAW, RT32_COMPARE_DRAW, RT32_REPLACED_DRAW };
 enum { RT32_DEFERRED_DRAW = RT32_REPLACED_DRAW + 1 };
 extern _Thread_local unsigned rt32_group_size;
 void rt32_finish_group_locked(void);
+extern _Thread_local unsigned rt32_present_source_fbo;
+static inline void rt32_forget_present_source(void) {
+    rt32_present_source_fbo = 0;
+}
 void rt32_flush_group(void);
 #else
 static inline void rt32_flush_group(void) {

@@ -373,3 +373,20 @@ attributes are supported. These cover some scene, postprocess and UI
 draws. No game-specific shader or UI assets are included. Programs needing
 multiple color outputs, shadow comparison sampling, instancing, unsupported
 built-ins or loose numeric uniforms still require GL.
+
+## Metal presentation and scaling
+
+With METAL_GROUPS=1 and RT32_PRESENT=metal, set RT32_METAL_FX=1 for
+spatial MetalFX on macOS 13 or later. This scales the viewport before
+compositing the optional preview. It preserves presentation flips and
+letterboxing. Non-upscales, unsupported devices and RT32_NO_METALFX use
+the regular presenter. The HUD adds MetalFX only when encoded.
+
+RT32_METAL_PRIVATE=1 RT32_METAL_DIRECT=1 lets the presenter take ownership
+of a finished private color texture in replace mode. This avoids the final
+GL copy and wait only when the same context immediately presents the same
+color attachment and exact zero-origin extent. A scissor, intervening GL
+work or another source returns to the IOSurface ring. Only read selection
+and framebuffer binds can intervene. Metal source in the HUD identifies
+a direct handoff. The guest FBO is still kept current for subsequent GL
+reads. No switch removes the GL context or the guest's earlier passes.

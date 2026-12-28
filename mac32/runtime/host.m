@@ -1071,6 +1071,9 @@ static void swap_buffers(CGLContextObj context) {
 void host_present(void) {
     static int present;
     rt32_flush_group();
+#ifdef RT32_METAL_GROUPS
+    rt32_forget_present_source();
+#endif
     present++;
     host_present_count = present;
     CGLContextObj context = host_ctx ? host_ctx : CGLGetCurrentContext();
@@ -1137,9 +1140,12 @@ static void hud_update(void) {
                           : [NSString stringWithFormat:@"%dx%d -> %dx%d stretch", engine_width, engine_height,
                                                        back_width, back_height];
     uint64_t extent = metal_extent;
-    if (extent)
-        resolution = [NSString stringWithFormat:@"%dx%d -> %ux%u GL + Metal", engine_width, engine_height,
-                                                (unsigned)(extent >> 32), (unsigned)extent];
+    if (extent) {
+        NSString *route = metal_direct_active ? @"Metal source" : @"GL + Metal";
+        NSString *scale = metal_spatial_active ? @" + MetalFX" : @"";
+        resolution = [NSString stringWithFormat:@"%dx%d -> %ux%u %@%@", engine_width, engine_height,
+                                                (unsigned)(extent >> 32), (unsigned)extent, route, scale];
+    }
     hud_label.stringValue = [NSString
         stringWithFormat:
             @" %3.0f fps   %.1f ms   worst %.0f ms   GPU %.1f ms \n %@ \n memory %.1f GB   game heap %u / 3328 MB ",

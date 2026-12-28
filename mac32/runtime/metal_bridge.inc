@@ -10,7 +10,13 @@ static int metal_failed;
 static _Atomic unsigned long long metal_extent;
 static _Atomic int metal_command_error;
 
-static int metal_slot(unsigned slot, int width, int height) {
+static _Atomic int metal_direct_active;
+static _Atomic int metal_spatial_active;
+#ifdef RT32_METAL_GROUPS
+static id<MTLTexture> take_private_source(unsigned slot, int width, int height);
+#endif
+
+static int metal_wait_slot(unsigned slot) {
     id<MTLCommandBuffer> previous = metal_pending[slot];
     if (previous) {
         [previous waitUntilCompleted];
@@ -18,6 +24,10 @@ static int metal_slot(unsigned slot, int width, int height) {
         if (previous.status == MTLCommandBufferStatusError)
             return 0;
     }
+    return 1;
+}
+
+static int metal_slot(unsigned slot, int width, int height) {
     if (metal_colors[slot].width == width && metal_colors[slot].height == height)
         return 1;
 
@@ -113,9 +123,23 @@ int host_metal_blit(int sx0, int sy0, int sx1, int sy1, int dx0, int dy0, int dx
             }
         }
         unsigned slot = metal_next++ % MFX_RING;
-        if (!metal_copy(slot, MIN(sx0, sx1), MIN(sy0, sy1), width, height)) {
+        if (!metal_wait_slot(slot)) {
             metal_disable();
             return 0;
+        }
+        id<MTLTexture> source = nil;
+#ifdef RT32_METAL_GROUPS
+        if (!MIN(sx0, sx1) && !MIN(sy0, sy1))
+            source = take_private_source(slot, width, height);
+        rt32_forget_present_source();
+#endif
+        BOOL direct = source != nil;
+        if (!source) {
+            if (!metal_copy(slot, MIN(sx0, sx1), MIN(sy0, sy1), width, height)) {
+                metal_disable();
+                return 0;
+            }
+            source = metal_colors[slot];
         }
         CGSize size = CGSizeMake(back_w, back_h);
         if (!CGSizeEqualToSize(mfx_layer.drawableSize, size))
@@ -131,7 +155,10 @@ int host_metal_blit(int sx0, int sy0, int sx1, int sy1, int dx0, int dy0, int dx
         MTLViewport viewport = { left, top, out_w, out_h, 0, 1 };
         BOOL flip_x = (sx1 < sx0) != (dx1 < dx0);
         BOOL flip_y = (sy1 < sy0) == (dy1 < dy0);
-        id<MTLCommandBuffer> commands = [metal_presenter encodeSource:metal_colors[slot]
+        // The GL ring stores bottom-up rows. A private target is already upright.
+        if (direct)
+            flip_y = !flip_y;
+        id<MTLCommandBuffer> commands = [metal_presenter encodeSource:source
                                                              target:drawable.texture
                                                            viewport:viewport
                                                               flipX:flip_x
@@ -154,6 +181,8 @@ int host_metal_blit(int sx0, int sy0, int sx1, int sy1, int dx0, int dy0, int dx
         metal_pending[slot] = commands;
         [commands commit];
         host_mfx_active = 0;
+        metal_direct_active = direct;
+        metal_spatial_active = metal_presenter.usedMetalFX;
         metal_extent = ((uint64_t)out_w << 32) | (unsigned)out_h;
         mfx_frame_presented = 1;
         mfx_show(1);

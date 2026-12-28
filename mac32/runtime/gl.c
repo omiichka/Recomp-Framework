@@ -553,19 +553,28 @@ volatile uint32_t gl_tex_del;
 #ifdef RT32_METAL_GROUPS
 // Generated wrappers trace before gl_enter. Take the same context lock for
 // a drain, and never carry the lock back across guest code.
-void rt32_flush_group(void) {
+static void drain_draws(void) {
     if (!rt32_group_size)
         return;
     gl_ctx_lock();
     rt32_finish_group_locked();
     gl_ctx_unlock();
 }
+
+void rt32_flush_group(void) {
+    drain_draws();
+    rt32_forget_present_source();
+}
 #endif
 
 void gl_trace(const char *name) {
 #ifdef RT32_METAL_GROUPS
     if (rt32_group_size && strcmp(name, "glDrawElementsBaseVertex"))
-        rt32_flush_group();
+        drain_draws();
+    // Only the final read selection and FBO binds preserve a private source.
+    if (rt32_present_source_fbo && strcmp(name, "glBindFramebuffer") && strcmp(name, "glBindFramebufferEXT") &&
+        strcmp(name, "glReadBuffer") && strcmp(name, "glBlitFramebuffer"))
+        rt32_forget_present_source();
 #endif
     gl_cur_name = name;
     if (__builtin_expect(clamp_r11, 1)) {
@@ -582,7 +591,7 @@ void gl_trace(const char *name) {
             if (name[2] == 'D' && name[3] == 'r' && (name[6] == 'E' || name[6] == 'A'))
                 gl_draws_frame++;
 #ifdef RT32_METAL_GROUPS
-            else if (!strncmp(name, "glDrawRangeElements", 19))
+            else if (name[2] == 'D' && !strncmp(name, "glDrawRangeElements", 19))
                 gl_draws_frame++;
 #endif
             return;
@@ -618,7 +627,7 @@ void gl_trace(const char *name) {
     if (name[2] == 'D' && name[3] == 'r' && (name[6] == 'E' || name[6] == 'A'))
         gl_draws_frame++;   // glDraw*
 #ifdef RT32_METAL_GROUPS
-    else if (!strncmp(name, "glDrawRangeElements", 19))
+    else if (name[2] == 'D' && !strncmp(name, "glDrawRangeElements", 19))
         gl_draws_frame++;
 #endif
     // RT32_TRACE_GL=1: log every GL call, and whether the call before it raised an error
@@ -701,6 +710,8 @@ void rt32_indexed_draw(CPU *c) {
     // A rejected indexed draw is also a barrier, even with an identical GL entry point.
     if (rt32_group_size)
         rt32_finish_group_locked();
+    if (action != RT32_REPLACED_DRAW)
+        rt32_forget_present_source();
 #endif
     if (action != RT32_REPLACED_DRAW)
         glDrawElementsBaseVertex(mode, count, type, gl_ptr_element(offset), base);
@@ -1623,6 +1634,10 @@ void I__glBlitFramebuffer(CPU *c) {
             return;
         }
     }
+#ifdef RT32_METAL_GROUPS
+    // A non-presenting blit can overwrite the candidate itself.
+    rt32_forget_present_source();
+#endif
     // the final image going to a larger window is upscaled with MetalFX (host.m) when possible. All four conditions
     // together mean "this is the game presenting its finished frame, and it needs enlarging":
     //   draw_framebuffer == 0   the destination is the window

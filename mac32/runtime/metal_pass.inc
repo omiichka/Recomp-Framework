@@ -179,6 +179,31 @@ static BOOL pass_copy(GLuint source, GLuint destination, int w, int h) {
 // The IOSurface remains the exchange point. A private target never aliases
 // GL storage and can be reused after the synchronous bridge completes.
 static id<MTLTexture> pass_private_color;
+static id<MTLTexture> presented_color[MFX_RING];
+_Thread_local unsigned rt32_present_source_fbo;
+
+static BOOL direct_requested(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *value = getenv("RT32_METAL_DIRECT");
+        enabled = value && !strcmp(value, "1");
+    }
+    return enabled;
+}
+
+static id<MTLTexture> take_private_source(unsigned slot, int width, int height) {
+    if (!rt32_present_source_fbo || pass_context != CGLGetCurrentContext() ||
+        pass_private_color.width != width || pass_private_color.height != height ||
+        (GLuint)pass_value(GL_READ_FRAMEBUFFER_BINDING) != rt32_present_source_fbo ||
+        pass_value(GL_READ_BUFFER) != GL_COLOR_ATTACHMENT0 || glIsEnabled(GL_SCISSOR_TEST))
+        return nil;
+    // The slot's last command buffer has completed. Exchange ownership so
+    // a draw on the independent pass queue cannot overwrite a presented frame.
+    id<MTLTexture> source = pass_private_color;
+    pass_private_color = presented_color[slot];
+    presented_color[slot] = source;
+    return source;
+}
 
 static BOOL private_target_requested(void) {
     static int enabled = -1;
@@ -236,6 +261,9 @@ static BOOL encode_pass_color(id<MTLCommandBuffer> commands, NSDictionary *packe
 }
 
 int rt32_pass_bridge(NSDictionary *packet, BOOL compare) {
+#ifdef RT32_METAL_GROUPS
+    rt32_forget_present_source();
+#endif
     int w = [packet[@"width"] intValue];
     int h = [packet[@"height"] intValue];
     GLuint original = (GLuint)pass_value(GL_DRAW_FRAMEBUFFER_BINDING);
@@ -260,7 +288,13 @@ int rt32_pass_bridge(NSDictionary *packet, BOOL compare) {
         pass_before = pass_pixels(original, w, h);
         return pass_before ? RT32_COMPARE_DRAW : RT32_GL_DRAW;
     }
-    return pass_copy(pass_fb, original, w, h) ? RT32_REPLACED_DRAW : RT32_GL_DRAW;
+    if (!pass_copy(pass_fb, original, w, h))
+        return RT32_GL_DRAW;
+#ifdef RT32_METAL_GROUPS
+    if (direct_requested() && private_target_requested())
+        rt32_present_source_fbo = original;
+#endif
+    return RT32_REPLACED_DRAW;
 }
 
 void rt32_compare_after_draw(unsigned frame, unsigned draw) {
