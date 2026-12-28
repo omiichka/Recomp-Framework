@@ -281,6 +281,17 @@ def shim(guest_name, host_name, return_code, codes, allow_double):
         body = call + ";"
     else:
         body = "c->eax = (uint32_t)%s;" % call
+    extra = {
+        "glDrawArrays": "ARG(0), (int)ARG(2), GL_NONE, 0, (int)ARG(1)",
+        "glDrawRangeElements": "ARG(0), (int)ARG(3), ARG(4), ARG(5), 0",
+        "glDrawRangeElementsBaseVertex": "ARG(0), (int)ARG(3), ARG(4), ARG(5), (int)ARG(6)",
+    }
+    if guest_name in extra:
+        body = (f"\n#ifdef RT32_METAL_GROUPS\n"
+                f"    int action = rt32_extra_draw({extra[guest_name]});\n"
+                f"    if (action != RT32_REPLACED_DRAW)\n        {body}\n"
+                "    if (action == RT32_COMPARE_DRAW)\n        rt32_extra_compare();\n"
+                f"#else\n    {body}\n#endif\n")
     return ('void I__%s(CPU *c) { gl_trace("%s"); gl_trace_args("%s", c, %d); gl_enter(c); %s gl_leave(); }'
             % (guest_name, guest_name, guest_name, slots, body))
 
@@ -290,6 +301,7 @@ def gen(out):
              '#define GL_DO_NOT_WARN_IF_MULTI_GL_VERSION_HEADERS_INCLUDED', '#include "rt.h"',
              '#include <OpenGL/gl.h>', '#include <OpenGL/glext.h>', '#include <OpenGL/gl3.h>',
              'void *gl_ptr_array(uint32_t g);', 'void *gl_ptr_element(uint32_t g);',
+             '#include "metal_live.h"',
              'void rt32_indexed_draw(CPU *c);', 'void gl_trace(const char *name);',
              'void gl_trace_args(const char *name, CPU *c, int nslots);', 'void gl_enter(CPU *c); void gl_leave(void);',
              '#define P(g) ((g) ? G2H(g) : NULL)', '']

@@ -356,3 +356,20 @@ Pass --compact to metal_programs.py to pack simple sampler and uniform
 block bindings into separate low slot ranges before producing MSL and
 reflection. This is optional. Reconvert the pair together, as metadata
 from an earlier translation may have different slot numbers.
+
+## Multiple materials and additional draw calls
+
+With extended state enabled, RT32_METAL_LIVE can point to the absolute
+output directory of metal_programs.py. A single program folder still
+works. The runtime reads up to 128 distinct linked pairs, sorted by
+directory name, matches both original shader strings and caches functions
+and pipelines by pair. Only use locally generated, trusted material folders.
+MSL compiles on first use. A failed pair leaves other programs available.
+
+Triangle lists in glDrawArrays and both glDrawRangeElements variants now
+participate in compare or replace. Array inputs are rebased with identity
+indices. Vertex-stage 2D textures, scalar float attributes and short packed
+attributes are supported. These cover some scene, postprocess and UI
+draws. No game-specific shader or UI assets are included. Programs needing
+multiple color outputs, shadow comparison sampling, instancing, unsupported
+built-ins or loose numeric uniforms still require GL.

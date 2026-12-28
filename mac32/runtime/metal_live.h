@@ -18,6 +18,8 @@ static inline void rt32_flush_group(void) {
 #endif
 int rt32_route_draw(unsigned frame, unsigned draw, unsigned mode, int count,
                     unsigned type, unsigned offset, int base);
+int rt32_extra_draw(unsigned mode, int count, unsigned type, unsigned offset, int base);
+void rt32_extra_compare(void);
 void rt32_compare_after_draw(unsigned frame, unsigned draw);
 int rt32_pass_eligible(void);
 #ifdef __OBJC__

@@ -597,7 +597,8 @@ void rt32_export_draw(unsigned frame, unsigned draw, unsigned mode, int count, u
 
 // Live inspection is independent of file capture. Keep all GL reads inside the guest draw, before UE3
 // can recycle its streaming buffers. Only Metal objects and immutable snapshots reach presentation.
-static NSDictionary *live_definition;
+static NSMutableDictionary *live_catalog;
+static NSMutableDictionary *live_definitions;
 static NSMutableDictionary *live_programs;
 static unsigned live_interval = 15;
 static unsigned live_number;
@@ -614,6 +615,35 @@ static unsigned live_option(const char *name, unsigned fallback, unsigned maximu
     return *end || value > maximum ? fallback : (unsigned)value;
 }
 
+static NSDictionary *read_program(NSString *dir) {
+    NSData *json = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"bindings.json"]];
+    NSDictionary *meta = json ? [NSJSONSerialization JSONObjectWithData:json options:0 error:NULL] : nil;
+    if (![meta isKindOfClass:NSDictionary.class] || ![meta[@"metal_binding_model"] isEqual:@"decoration"])
+        return nil;
+    NSMutableDictionary *settings = [meta mutableCopy];
+    for (NSString *stage in @[@"vert", @"frag"]) {
+        NSString *key = [@"linked." stringByAppendingString:stage];
+        NSString *source = [NSString stringWithFormat:@"scene.%@.metal", stage];
+        settings[key] = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:key]
+                                                 encoding:NSUTF8StringEncoding error:NULL];
+        settings[source] = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:source]
+                                                    encoding:NSUTF8StringEncoding error:NULL];
+        if (!settings[key] || !settings[source])
+            return nil;
+    }
+    settings[@"directory"] = dir;
+    return [settings copy];
+}
+
+static void add_program(NSString *dir) {
+    NSDictionary *program = read_program(dir);
+    if (!program)
+        return;
+    NSArray *key = @[program[@"linked.vert"], program[@"linked.frag"]];
+    if (!live_catalog[key])
+        live_catalog[key] = program;
+}
+
 static void live_configure(void) {
     const char *mode = getenv("RT32_PRESENT");
     const char *choice = getenv("RT32_METAL_LIVE");
@@ -627,22 +657,24 @@ static void live_configure(void) {
         NSString *dir = [NSString stringWithUTF8String:choice];
         if (!dir.isAbsolutePath)
             return;
-        NSData *json = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"bindings.json"]];
-        NSDictionary *meta = json ? [NSJSONSerialization JSONObjectWithData:json options:0 error:NULL] : nil;
-        if (![meta isKindOfClass:NSDictionary.class] || ![meta[@"metal_binding_model"] isEqual:@"decoration"])
-            return;
-        NSMutableDictionary *settings = [meta mutableCopy];
-        for (NSString *stage in @[@"vert", @"frag"]) {
-            NSString *key = [@"linked." stringByAppendingString:stage];
-            NSString *source = [NSString stringWithFormat:@"scene.%@.metal", stage];
-            settings[key] = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:key]
-                                                     encoding:NSUTF8StringEncoding error:NULL];
-            settings[source] = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:source]
-                                                        encoding:NSUTF8StringEncoding error:NULL];
-            if (!settings[key] || !settings[source])
-                return;
+        live_catalog = [NSMutableDictionary dictionary];
+        live_definitions = [NSMutableDictionary dictionary];
+        add_program(dir);
+#ifdef RT32_METAL_GROUPS
+        if (!live_catalog.count && rt32_extended_state()) {
+            NSArray *children = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:NULL];
+            for (NSString *name in [children sortedArrayUsingSelector:@selector(compare:)]) {
+                if (live_catalog.count >= 128)
+                    break;
+                @autoreleasepool {
+                    add_program([dir stringByAppendingPathComponent:name]);
+                }
+            }
         }
-        live_definition = settings;
+#endif
+        if (!live_catalog.count)
+            return;
+        fprintf(stderr, "[metal-live] loaded %lu shader pairs\n", (unsigned long)live_catalog.count);
         live_programs = [NSMutableDictionary dictionary];
     }
     live_enabled = YES;
@@ -660,21 +692,27 @@ void rt32_live_link(unsigned program, int linked) {
         if (!live_enabled || live_wire)
             return;
         [live_programs removeObjectForKey:@(program)];
+        [live_definitions removeObjectForKey:@(program)];
         if (!linked)
             return;
         NSArray *stages = linked_stages(program);
         if (stages.count != 2)
             return;
-        unsigned matched = 0;
+        NSString *vert = nil;
+        NSString *frag = nil;
         for (NSDictionary *stage in stages) {
             GLenum type = [stage[@"type"] unsignedIntValue];
-            if (type == GL_VERTEX_SHADER && [live_definition[@"linked.vert"] isEqual:stage[@"source"]])
-                matched |= 1;
-            if (type == GL_FRAGMENT_SHADER && [live_definition[@"linked.frag"] isEqual:stage[@"source"]])
-                matched |= 2;
+            if (type == GL_VERTEX_SHADER)
+                vert = stage[@"source"];
+            if (type == GL_FRAGMENT_SHADER)
+                frag = stage[@"source"];
         }
-        if (matched != 3)
+        if (!vert || !frag)
             return;
+        NSDictionary *pair = live_catalog[@[vert, frag]];
+        if (!pair)
+            return;
+        live_definitions[@(program)] = pair;
         NSMutableDictionary *locations = [NSMutableDictionary dictionary];
         for (NSDictionary *input in program_inputs(program, YES))
             locations[input[@"name"]] = input[@"location"];
@@ -683,19 +721,40 @@ void rt32_live_link(unsigned program, int linked) {
     }
 }
 
+static NSArray *program_textures(NSDictionary *definition) {
+    NSArray *fragment = definition[@"frag"][@"textures"] ?: @[];
+    NSArray *vertex = definition[@"vert"][@"textures"];
+    return vertex.count ? [fragment arrayByAddingObjectsFromArray:vertex] : fragment;
+}
+
 static NSDictionary *snapshot_with_window(GLuint program, int count, GLenum type, GLuint offset, GLint base,
                                           NSMutableDictionary *window) {
     GLuint first = 0;
     GLuint vertices = 0;
-    NSData *indices = mesh_indices(count, type, offset, base, &first, &vertices);
+    NSData *indices = nil;
+    if (type == GL_NONE && rt32_extended_state()) {
+        // Keep the original first vertex for the vertex-ID guard.
+        if (base < 0 || count < 3 || count > 131072 || (uint64_t)base + count > INT32_MAX)
+            return nil;
+        first = (GLuint)base;
+        vertices = (GLuint)count;
+        NSMutableData *linear = [NSMutableData dataWithLength:(NSUInteger)count * sizeof(uint32_t)];
+        uint32_t *order = linear.mutableBytes;
+        for (GLuint i = 0; i < vertices; i++)
+            order[i] = i;
+        indices = linear;
+    } else {
+        indices = mesh_indices(count, type, offset, base, &first, &vertices);
+    }
     if (!indices || vertices > 131072)
         return nil;
     GLint limit = 0;
     glGetIntegerv(GL_MAX_VERTEX_ATTRIBS, &limit);
     NSUInteger budget = 8u << 20;
     NSMutableDictionary *streams = [NSMutableDictionary dictionary];
+    NSDictionary *live_definition = live_definitions[@(program)];
     NSArray *inputs = live_wire ? @[@{@"location": @0}] : live_definition[@"vert"][@"inputs"];
-    if (!inputs.count)
+    if (!inputs.count && (!live_definition || !rt32_extended_state()))
         return nil;
     for (NSDictionary *input in inputs) {
         NSNumber *index = live_wire ? @(live_position) : live_programs[@(program)][input[@"name"]];
@@ -723,7 +782,7 @@ static NSDictionary *snapshot_with_window(GLuint program, int count, GLenum type
     if (!live_wire) {
         packet[@"definition"] = live_definition;
         packet[@"blocks"] = uniform_blocks(program, YES);
-        NSArray *textures = live_definition[@"frag"][@"textures"];
+        NSArray *textures = program_textures(packet[@"definition"]);
         if (textures.count) {
             NSSet *wanted = [NSSet setWithArray:[textures valueForKey:@"name"]];
             packet[@"material"] = capture_material(program, wanted);
@@ -787,6 +846,7 @@ static BOOL pass_supported_inputs(GLuint program) {
 }
 
 static BOOL pass_program_ready(GLuint program) {
+    NSDictionary *live_definition = live_definitions[@(program)];
     if (!live_programs[@(program)] || !live_definition || live_wire || rt32_live_disabled())
         return NO;
     return pass_sources_ready(live_definition[@"linked.vert"], live_definition[@"linked.frag"]);
@@ -795,7 +855,7 @@ static BOOL pass_program_ready(GLuint program) {
 static BOOL pass_packet_ready(NSDictionary *packet) {
     if (!packet)
         return NO;
-    NSArray *textures = live_definition[@"frag"][@"textures"];
+    NSArray *textures = program_textures(packet[@"definition"]);
     for (NSDictionary *texture in textures) {
         if (!packet[@"material"][@"samples"][texture[@"name"]])
             return NO;
@@ -850,6 +910,7 @@ static BOOL group_input_ready(GLuint program) {
     glGetProgramiv(program, GL_TRANSFORM_FEEDBACK_VARYINGS, &varyings);
     if (varyings)
         return NO;
+    NSDictionary *live_definition = live_definitions[@(program)];
     // Rebasing a whole range must not change shader-visible vertex numbers.
     return ![live_definition[@"scene.vert.metal"] containsString:@"[[vertex_id]]"] &&
            ![live_definition[@"linked.vert"] containsString:@"gl_VertexID"];

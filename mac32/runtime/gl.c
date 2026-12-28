@@ -581,6 +581,10 @@ void gl_trace(const char *name) {
             gl_calls_frame++;
             if (name[2] == 'D' && name[3] == 'r' && (name[6] == 'E' || name[6] == 'A'))
                 gl_draws_frame++;
+#ifdef RT32_METAL_GROUPS
+            else if (!strncmp(name, "glDrawRangeElements", 19))
+                gl_draws_frame++;
+#endif
             return;
         }
     }
@@ -613,6 +617,10 @@ void gl_trace(const char *name) {
     }
     if (name[2] == 'D' && name[3] == 'r' && (name[6] == 'E' || name[6] == 'A'))
         gl_draws_frame++;   // glDraw*
+#ifdef RT32_METAL_GROUPS
+    else if (!strncmp(name, "glDrawRangeElements", 19))
+        gl_draws_frame++;
+#endif
     // RT32_TRACE_GL=1: log every GL call, and whether the call before it raised an error
     if (gl_tracing < 0)
         gl_tracing = getenv("RT32_TRACE_GL") != NULL;
@@ -698,6 +706,35 @@ void rt32_indexed_draw(CPU *c) {
         glDrawElementsBaseVertex(mode, count, type, gl_ptr_element(offset), base);
     if (action == RT32_COMPARE_DRAW)
         rt32_compare_after_draw(frame, draw);
+}
+
+// Only the BaseVertex shim may defer work past gl_leave. Flush any singleton
+// produced by the range shims before returning to the generated caller.
+int rt32_extra_draw(unsigned mode, int count, unsigned type, unsigned offset, int base) {
+#ifdef RT32_METAL_GROUPS
+    extern volatile int host_present_count;
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *state = getenv("RT32_METAL_STATE");
+        const char *pass = getenv("RT32_METAL_PASS");
+        enabled = state && !strcmp(state, "1") && pass &&
+                  (!strcmp(pass, "replace") || !strcmp(pass, "compare"));
+    }
+    if (enabled) {
+        int action = rt32_route_draw(host_present_count + 1, gl_draws_frame, mode, count, type, offset, base);
+        if (action == RT32_DEFERRED_DRAW) {
+            rt32_finish_group_locked();
+            return RT32_REPLACED_DRAW;
+        }
+        return action;
+    }
+#endif
+    return RT32_GL_DRAW;
+}
+
+void rt32_extra_compare(void) {
+    extern volatile int host_present_count;
+    rt32_compare_after_draw(host_present_count + 1, gl_draws_frame);
 }
 
 // glGetString: host strings live outside guest memory; copy each into a guest buffer once

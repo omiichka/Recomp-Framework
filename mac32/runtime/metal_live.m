@@ -130,30 +130,49 @@ static id<MTLFunction> compile_function(NSString *source, NSString *name) {
     return [library newFunctionWithName:name];
 }
 
+static NSMutableDictionary *shader_pairs;
+
 static BOOL setup(id<MTLDevice> device, NSDictionary *definition) {
-    if (device == current_device && vertex && fragment && depth_test)
-        return YES;
-    current_device = device;
-    reset_upload_cache();
-    pipelines = [NSMutableDictionary dictionary];
-    output = nil;
-    depth = nil;
-    if (definition) {
-        NSArray *outputs = definition[@"frag"][@"outputs"];
-        if (outputs.count != 1 || ![outputs[0][@"location"] isEqual:@0] ||
-            [definition[@"vert"][@"textures"] count])
-            return NO;
-        vertex = compile_function(definition[@"scene.vert.metal"], @"scene_vert");
-        fragment = compile_function(definition[@"scene.frag.metal"], @"scene_frag");
-    } else {
-        vertex = compile_function(wire_shader, @"inspect_vertex");
-        fragment = compile_function(wire_shader, @"inspect_fragment");
+    if (device != current_device) {
+        current_device = device;
+        reset_upload_cache();
+        shader_pairs = [NSMutableDictionary dictionary];
+        output = nil;
+        depth = nil;
+        MTLDepthStencilDescriptor *test = [MTLDepthStencilDescriptor new];
+        test.depthCompareFunction = MTLCompareFunctionLessEqual;
+        test.depthWriteEnabled = YES;
+        depth_test = [device newDepthStencilStateWithDescriptor:test];
     }
-    MTLDepthStencilDescriptor *test = [MTLDepthStencilDescriptor new];
-    test.depthCompareFunction = MTLCompareFunctionLessEqual;
-    test.depthWriteEnabled = YES;
-    depth_test = [device newDepthStencilStateWithDescriptor:test];
-    return vertex && fragment && depth_test;
+    if (!depth_test)
+        return NO;
+    NSString *key = definition[@"directory"] ?: @"wire";
+    id entry = shader_pairs[key];
+    if (entry == NSNull.null)
+        return NO;
+    if (!entry) {
+        if (definition) {
+            NSArray *outputs = definition[@"frag"][@"outputs"];
+            if (outputs.count != 1 || ![outputs[0][@"location"] isEqual:@0] ||
+                (!rt32_extended_state() && [definition[@"vert"][@"textures"] count]))
+                return NO;
+        }
+        // Scope failures and layout caches to this exact shader pair.
+        NSString *vs = definition ? definition[@"scene.vert.metal"] : wire_shader;
+        NSString *fs = definition ? definition[@"scene.frag.metal"] : wire_shader;
+        id<MTLFunction> v = compile_function(vs, definition ? @"scene_vert" : @"inspect_vertex");
+        id<MTLFunction> f = compile_function(fs, definition ? @"scene_frag" : @"inspect_fragment");
+        if (!v || !f) {
+            shader_pairs[key] = NSNull.null;
+            return NO;
+        }
+        entry = @{@"v": v, @"f": f, @"pipelines": [NSMutableDictionary dictionary]};
+        shader_pairs[key] = entry;
+    }
+    vertex = entry[@"v"];
+    fragment = entry[@"f"];
+    pipelines = entry[@"pipelines"];
+    return YES;
 }
 
 static id<MTLTexture> target(MTLPixelFormat format, unsigned width, unsigned height, BOOL sampled) {
@@ -196,6 +215,10 @@ static id<MTLBuffer> upload(NSData *bytes) {
 static MTLVertexFormat attribute(NSDictionary *stream, unsigned *stride) {
     unsigned n = [stream[@"components"] unsignedIntValue];
     BOOL norm = [stream[@"normalized"] boolValue];
+    if (n == 1 && [stream[@"type"] intValue] == GL_FLOAT && rt32_extended_state()) {
+        *stride = 4;
+        return MTLVertexFormatFloat;
+    }
     if (n < 2 || n > 4)
         return MTLVertexFormatInvalid;
     switch ([stream[@"type"] intValue]) {
@@ -235,8 +258,20 @@ static BOOL add_streams(NSDictionary *packet, MTLVertexDescriptor *desc, NSMutab
         MTLVertexFormat format = attribute(stream, &stride);
         if (!packet[@"definition"])
             format = MTLVertexFormatFloat3;
-        if (!stride || stride % 4 || bytes.length % stride || format == MTLVertexFormatInvalid)
+        if (!stride || bytes.length % stride || format == MTLVertexFormatInvalid)
             return NO;
+        if (stride % 4) {
+            if (!rt32_extended_state())
+                return NO;
+            // Small UV and color attributes may have a two or three byte stride.
+            unsigned aligned = (stride + 3) & ~3u;
+            NSUInteger vertices = bytes.length / stride;
+            NSMutableData *padded = [NSMutableData dataWithLength:aligned * vertices];
+            for (NSUInteger i = 0; i < vertices; i++)
+                memcpy((uint8_t *)padded.mutableBytes + i * aligned, (const uint8_t *)bytes.bytes + i * stride, stride);
+            bytes = padded;
+            stride = aligned;
+        }
         unsigned slot = 30 - index;
         desc.attributes[index].bufferIndex = slot;
         desc.attributes[index].format = format;
@@ -534,7 +569,8 @@ static BOOL render_packet(id<MTLCommandBuffer> commands, NSDictionary *packet, i
     BOOL preview = destination == nil;
     NSDictionary *definition = packet[@"definition"];
     if (!setup(commands.device, definition)) {
-        disabled = YES;
+        if (!rt32_extended_state())
+            disabled = YES;
         return NO;
     }
     if ([packet[@"first"] unsignedIntValue] && [definition[@"scene.vert.metal"] containsString:@"[[vertex_id]]"])
@@ -545,6 +581,8 @@ static BOOL render_packet(id<MTLCommandBuffer> commands, NSDictionary *packet, i
     NSMutableDictionary *constants = [NSMutableDictionary dictionary];
     NSMutableDictionary *textures = [NSMutableDictionary dictionary];
     NSMutableDictionary *samplers = [NSMutableDictionary dictionary];
+    NSMutableDictionary *vertex_textures = [NSMutableDictionary dictionary];
+    NSMutableDictionary *vertex_samplers = [NSMutableDictionary dictionary];
     MTLVertexDescriptor *layout = [MTLVertexDescriptor vertexDescriptor];
     id<MTLTexture> color = preview ? output : destination;
     NSMutableString *key = [NSMutableString stringWithFormat:@"%lu/%d/", (unsigned long)color.pixelFormat, preview];
@@ -553,6 +591,7 @@ static BOOL render_packet(id<MTLCommandBuffer> commands, NSDictionary *packet, i
     if (definition) {
         if (!bind_blocks(definition[@"vert"][@"ubos"], packet[@"blocks"], inputs) ||
             !bind_blocks(definition[@"frag"][@"ubos"], packet[@"blocks"], constants) ||
+            !add_images(definition[@"vert"][@"textures"], packet[@"material"], vertex_textures, vertex_samplers) ||
             !add_images(definition[@"frag"][@"textures"], packet[@"material"], textures, samplers))
             return NO;
     } else if (!bounds_buffer(packet, inputs))
@@ -566,7 +605,7 @@ static BOOL render_packet(id<MTLCommandBuffer> commands, NSDictionary *packet, i
     }
     NSDictionary *entry = pipeline_for([key copy], layout, color, preview, encoded ? &state : NULL);
     MTLRenderPipelineReflection *reflection = entry[@"reflection"];
-    if (!entry || !resources_ready(reflection.vertexArguments, inputs, nil, nil) ||
+    if (!entry || !resources_ready(reflection.vertexArguments, inputs, vertex_textures, vertex_samplers) ||
         !resources_ready(reflection.fragmentArguments, constants, textures, samplers))
         return NO;
     id<MTLBuffer> indices = upload(packet[@"indices"]);
@@ -612,6 +651,10 @@ static BOOL render_packet(id<MTLCommandBuffer> commands, NSDictionary *packet, i
         [encoder setVertexBuffer:inputs[slot] offset:0 atIndex:slot.unsignedIntegerValue];
     for (NSNumber *slot in constants)
         [encoder setFragmentBuffer:constants[slot] offset:0 atIndex:slot.unsignedIntegerValue];
+    for (NSNumber *slot in vertex_textures) {
+        [encoder setVertexTexture:vertex_textures[slot] atIndex:slot.unsignedIntegerValue];
+        [encoder setVertexSamplerState:vertex_samplers[slot] atIndex:slot.unsignedIntegerValue];
+    }
     for (NSNumber *slot in textures) {
         [encoder setFragmentTexture:textures[slot] atIndex:slot.unsignedIntegerValue];
         [encoder setFragmentSamplerState:samplers[slot] atIndex:slot.unsignedIntegerValue];
