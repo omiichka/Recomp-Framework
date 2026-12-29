@@ -1,0 +1,323 @@
+// The guest imports keep their original ABI. Only Metal objects cross into
+// the driver. Guest constants are integer values from the mac32 calling convention.
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import "metal_native.h"
+#import "metal_present.h"
+#include "metal_guest_tokens.h"
+#include "host/time.h"
+#include "rt.h"
+#include "tables.h"
+#include "game32.h"
+#undef C
+#include <math.h>
+#include <unistd.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// The guest render thread has no Cocoa event loop to drain autoreleased
+// objects for it. Scope temporary Foundation objects to each guest import.
+#define ENTRY(name) \
+    static inline void native_##name(CPU *c); \
+    void I__gl##name(CPU *c) { \
+        @autoreleasepool { native_##name(c); } \
+    } \
+    static inline void native_##name(CPU *c)
+#define ALIAS(name,base) ENTRY(name) { I__gl##base(c); }
+#define OUT(i,x) do { if (ARG(i)) wr32(ARG(i), (uint32_t)(x)); } while (0)
+#define RETURN(x) do { c->eax = (uint32_t)(x); return; } while (0)
+
+float gl_win_scale = 1, gl_win_off_x, gl_win_off_y;
+volatile int gl_engine_w, gl_engine_h;
+volatile float host_gpu_ms;
+extern volatile float host_hud_ms, host_hud_worst;
+
+static id<MTLDevice> gpu;
+static id<MTLCommandQueue> queue;
+static CAMetalLayer *surface;
+static RT32MetalPresenter *presenter;
+static id<MTLCommandBuffer> commands;
+static id<MTLRenderCommandEncoder> encoder;
+static id<MTLTexture> outputImage;
+static BOOL flipX, flipY, linearFilter, logFrames;
+static unsigned draws, clears, uploads, stateChanges;
+static uint64_t uploadBytes;
+static GLuint nextName = 1;
+static NSMutableDictionary *buffers, *images, *targets, *arrays, *shaders, *programs;
+static NSMutableDictionary *samplers, *depthStates, *fences, *queries, *strings;
+static NSMutableDictionary *boundBuffers;
+static NSMutableArray *extensions;
+
+uint32_t gl_total_vram(void) {
+    // Limit the reported working set to a positive signed guest byte count.
+    uint64_t bytes = gpu.recommendedMaxWorkingSetSize;
+    return (uint32_t)MIN(bytes ?: 1024ull*1024*1024, 2047ull*1024*1024);
+}
+static uint32_t guestError;
+
+static void stopMetal(NSString *reason) __attribute__((noreturn));
+static void stopMetal(NSString *reason) {
+    fprintf(stderr, "[metal-fatal] %s\n", reason.UTF8String);
+    fflush(stderr);
+    exit(1);
+}
+
+static id<MTLCommandBuffer> batch(void) {
+    if (!commands) {
+        commands = [queue commandBuffer];
+        if (!commands)
+            stopMetal(@"Could not allocate scene command buffer");
+        commands.label = @"mac32 scene";
+    }
+    return commands;
+}
+
+static void endPass(void) {
+    [encoder endEncoding];
+    encoder = nil;
+}
+
+static void checkCommands(id<MTLCommandBuffer> completed) {
+    if (completed.error)
+        stopMetal(completed.error.description);
+}
+
+static id<MTLCommandBuffer> submit(BOOL wait) {
+    endPass();
+    id<MTLCommandBuffer> work = batch();
+    [work addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        checkCommands(done);
+        host_gpu_ms = (float)((done.GPUEndTime - done.GPUStartTime) * 1000);
+    }];
+    [work commit];
+    commands = nil;
+    if (wait)
+        [work waitUntilCompleted];
+    return work;
+}
+
+id<MTLCommandQueue> mt_scene_queue(void) {
+    return queue;
+}
+BOOL mt_used_fx(void) {
+    return presenter.usedMetalFX;
+}
+
+@interface MTGuestBuffer : NSObject {
+@public
+    uint32_t address, length, mapOffset, mapLength, access;
+    id<MTLBuffer> snapshot;
+    BOOL mapped;
+    unsigned dirtyStart, dirtyEnd;
+}
+@end
+@implementation MTGuestBuffer
+- (void)dealloc {
+    if (address)
+        gfree(address);
+}
+@end
+
+// Copy small streaming ranges through ordered blits. The CPU never edits a
+// GPU allocation already referenced by an earlier draw. Replacing the whole
+// store can instead drop its reference and let Metal retain in-flight versions.
+static void changed(MTGuestBuffer *b, unsigned start, unsigned size) {
+    if (!size || !b->snapshot)
+        return;
+    if (size >= b->length/2 || b->length < 65536 || (b->length & 3)) {
+        b->snapshot = nil;
+        b->dirtyEnd = 0;
+        return;
+    }
+    unsigned end = (start+size+3u)&~3u;
+    start &= ~3u;
+    b->dirtyStart = b->dirtyEnd ? MIN(start,b->dirtyStart) : start;
+    b->dirtyEnd = MAX(b->dirtyEnd, MIN(b->length,end));
+}
+static id<MTLBuffer> freeze(MTGuestBuffer *b) {
+    if (!b || !b->length)
+        return nil;
+    if (!b->snapshot) {
+        b->snapshot = [gpu newBufferWithBytes:G2H(b->address) length:b->length options:MTLResourceStorageModeShared];
+        if (!b->snapshot)
+            stopMetal(@"Buffer allocation failed");
+        b->dirtyEnd = 0;
+        uploadBytes += b->length;
+    } else if (b->dirtyEnd) {
+        unsigned n = b->dirtyEnd-b->dirtyStart;
+        id<MTLBuffer> data = [gpu newBufferWithBytes:G2H(b->address+b->dirtyStart)
+                                            length:n options:MTLResourceStorageModeShared];
+        if (!data)
+            stopMetal(@"Buffer upload allocation failed");
+        endPass();
+        id<MTLBlitCommandEncoder> blit = [batch() blitCommandEncoder];
+        [blit copyFromBuffer:data sourceOffset:0 toBuffer:b->snapshot destinationOffset:b->dirtyStart size:n];
+        [blit endEncoding];
+        uploadBytes += n;
+        b->dirtyEnd = 0;
+    }
+    return b->snapshot;
+}
+
+typedef struct {
+    GLuint buffer, offset, stride, count, type, divisor;
+    BOOL enabled, normalized, integer;
+} MTAttribute;
+
+@interface MTVertexArray : NSObject {
+@public
+    MTAttribute fields[16];
+    GLuint indices;
+}
+@end
+@implementation MTVertexArray
+@end
+static MTVertexArray *vao;
+static GLuint uniformPoints[64];
+
+static GLuint bufferName(GLenum target) {
+    if (target == GL_ELEMENT_ARRAY_BUFFER)
+        return vao->indices;
+    return [boundBuffers[@(target)] unsignedIntValue];
+}
+
+static MTGuestBuffer *bound(GLenum target) {
+    MTGuestBuffer *b = buffers[@(bufferName(target))];
+    if (!b)
+        stopMetal([NSString stringWithFormat:@"No buffer bound for target 0x%x", target]);
+    return b;
+}
+
+static void bindBuffer(GLenum target, GLuint name) {
+    if (name && !buffers[@(name)])
+        buffers[@(name)] = [MTGuestBuffer new];
+    if (target == GL_ELEMENT_ARRAY_BUFFER)
+        vao->indices = name;
+    else
+        boundBuffers[@(target)] = @(name);
+}
+
+ENTRY(BindBuffer) {
+    bindBuffer(ARG(0), ARG(1));
+}
+ENTRY(BindBufferBase) {
+    if (ARG(0) != GL_UNIFORM_BUFFER || ARG(1) >= 64)
+        stopMetal(@"Unsupported indexed buffer target");
+    uniformPoints[ARG(1)] = ARG(2);
+    bindBuffer(ARG(0), ARG(2));
+}
+ENTRY(BufferData) {
+    MTGuestBuffer *b = bound(ARG(0));
+    if (b->address)
+        gfree(b->address);
+    b->length = ARG(1);
+    b->address = b->length ? gmalloc(b->length) : 0;
+    if (b->length && !b->address)
+        stopMetal(@"Guest buffer heap exhausted");
+    if (ARG(2) && b->length)
+        memcpy(G2H(b->address), G2H(ARG(2)), b->length);
+    b->snapshot = nil;
+    b->mapped = NO;
+}
+static void checkRange(MTGuestBuffer *b, unsigned offset, unsigned size) {
+    if (offset > b->length || size > b->length - offset)
+        stopMetal(@"Guest buffer range exceeds storage");
+}
+ENTRY(BufferSubData) {
+    MTGuestBuffer *b = bound(ARG(0));
+    checkRange(b, ARG(1), ARG(2));
+    memcpy(G2H(b->address + ARG(1)), G2H(ARG(3)), ARG(2));
+    changed(b,ARG(1),ARG(2));
+}
+static uint32_t mapBuffer(GLenum target, unsigned off, unsigned n, unsigned flags) {
+    MTGuestBuffer *b = bound(target);
+    checkRange(b, off, n);
+    if (b->mapped || !n)
+        return 0;
+    b->mapped = YES;
+    b->mapOffset = off;
+    b->mapLength = n;
+    b->access = flags;
+    return b->address + off;
+}
+ENTRY(MapBuffer) {
+    RETURN(mapBuffer(ARG(0), 0, bound(ARG(0))->length, ARG(1) == GL_READ_ONLY ? GL_MAP_READ_BIT : GL_MAP_WRITE_BIT));
+}
+ENTRY(MapBufferRange) {
+    RETURN(mapBuffer(ARG(0), ARG(1), ARG(2), ARG(3)));
+}
+ENTRY(FlushMappedBufferRange) {
+    MTGuestBuffer *b = bound(ARG(0));
+    if (!b->mapped || ARG(1) > b->mapLength || ARG(2) > b->mapLength - ARG(1))
+        stopMetal(@"Bad mapped flush");
+    changed(b,b->mapOffset+ARG(1),ARG(2));
+}
+ENTRY(UnmapBuffer) {
+    MTGuestBuffer *b = bound(ARG(0));
+    if (!b->mapped)
+        RETURN(0);
+    if (b->access & GL_MAP_WRITE_BIT)
+        changed(b,b->mapOffset,b->mapLength);
+    b->mapped = NO;
+    RETURN(1);
+}
+
+static void generate(CPU *c) {
+    for (unsigned i = 0; i < ARG(0); i++)
+        wr32(ARG(1) + 4*i, nextName++);
+}
+static void discard(CPU *c, NSMutableDictionary *pool) {
+    for (unsigned i = 0; i < ARG(0); i++)
+        [pool removeObjectForKey:@(rd32(ARG(1) + 4*i))];
+}
+ENTRY(GenBuffers) { generate(c); }
+ENTRY(DeleteBuffers) {
+    for (unsigned i = 0; i < ARG(0); i++) {
+        GLuint name = rd32(ARG(1) + 4*i);
+        for (NSNumber *key in boundBuffers.allKeys)
+            if ([boundBuffers[key] unsignedIntValue] == name)
+                [boundBuffers removeObjectForKey:key];
+        for (unsigned j = 0; j < 64; j++)
+            if (uniformPoints[j] == name)
+                uniformPoints[j] = 0;
+        if (vao->indices == name)
+            vao->indices = 0;
+    }
+    discard(c, buffers);
+}
+ENTRY(GenVertexArrays) { generate(c); }
+ENTRY(DeleteVertexArrays) {
+    discard(c, arrays);
+}
+ENTRY(BindVertexArray) {
+    NSNumber *key = @(ARG(0));
+    if (!arrays[key])
+        arrays[key] = [MTVertexArray new];
+    vao = arrays[key];
+}
+static MTAttribute *attribute(unsigned index) {
+    if (index >= 16)
+        stopMetal(@"Vertex attribute index exceeds 15");
+    return &vao->fields[index];
+}
+ENTRY(EnableVertexAttribArray) { attribute(ARG(0))->enabled = YES; }
+ENTRY(DisableVertexAttribArray) { attribute(ARG(0))->enabled = NO; }
+ENTRY(VertexAttribDivisorARB) { attribute(ARG(0))->divisor = ARG(1); }
+static void setAttribute(CPU *c, BOOL integer) {
+    MTAttribute *a = attribute(ARG(0));
+    a->buffer = bufferName(GL_ARRAY_BUFFER);
+    a->count = ARG(1);
+    a->type = ARG(2);
+    a->normalized = !integer && ARG(3);
+    a->integer = integer;
+    a->stride = ARG(integer ? 3 : 4);
+    a->offset = ARG(integer ? 4 : 5);
+}
+ENTRY(VertexAttribPointer) { setAttribute(c, NO); }
+ENTRY(VertexAttribIPointer) { setAttribute(c, YES); }
+
+#include "metal_native_images.inc"
+#include "metal_native_programs.inc"
+#include "metal_native_draw.inc"
+#include "metal_native_abi.inc"

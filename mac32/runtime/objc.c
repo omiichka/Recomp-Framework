@@ -11,7 +11,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#ifndef RT32_NATIVE_METAL
 #include <OpenGL/OpenGL.h>
+#endif
 
 #define RET(v) (c->eax = (uint32_t)(v))
 #define OBJ_MAGIC 0x4F424A46u   // 'OBJF'
@@ -266,8 +268,10 @@ static void dispatch(CPU *c) {
             return;
         if (!strcmp(cls, "NSOpenGLContext")) {
             if (!strcmp(sel, "clearCurrentContext")) {
+#ifndef RT32_NATIVE_METAL
                 rt32_flush_group();
                 CGLSetCurrentContext(NULL);
+#endif
                 RET(0);
                 return;
             }
@@ -308,7 +312,11 @@ static void dispatch(CPU *c) {
     if (!strcmp(obj->cls, "NSOpenGLPixelFormat")) {
         if (!strcmp(sel, "initWithAttributes:")) {   // log what the game asks for (profile, depth, samples...)
             uint32_t attributes = ARG(2);
+#ifdef RT32_NATIVE_METAL
+            fprintf(stderr, "[metal-abi] pixel format attributes:");
+#else
             fprintf(stderr, "[gl] NSOpenGLPixelFormat attributes:");
+#endif
             for (int i = 0; attributes && i < 64; i++) {
                 uint32_t attribute = rd32(attributes + 4 * i);
                 if (!attribute)
@@ -334,11 +342,13 @@ static void dispatch(CPU *c) {
             return;
         }
         if (!strcmp(sel, "makeCurrentContext")) {
+#ifndef RT32_NATIVE_METAL
             extern void *host_cgl_context(void);
             extern void host_note_gl_bind(void);
             rt32_flush_group();
             host_note_gl_bind();
             CGLSetCurrentContext((CGLContextObj)host_cgl_context());
+#endif
             RET(0);
             return;
         }

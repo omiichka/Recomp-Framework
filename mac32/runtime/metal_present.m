@@ -22,12 +22,12 @@ static NSString *const present_source =
     "    return half4(color.sample(filtering, v.uv).rgb, 1.0h);\n"
     "}\n";
 
-#ifdef RT32_METAL_GROUPS
+#if defined(RT32_METAL_GROUPS) || defined(RT32_NATIVE_METAL)
 #include "metal_spatial.inc"
 #endif
 
 @implementation RT32MetalPresenter {
-#ifdef RT32_METAL_GROUPS
+#if defined(RT32_METAL_GROUPS) || defined(RT32_NATIVE_METAL)
     id _spatial;
 #endif
     id<MTLCommandQueue> _queue;
@@ -56,14 +56,20 @@ static NSString *const present_source =
         NSLog(@"[metal] presentation pipeline: %@", error);
         return nil;
     }
-#ifdef RT32_METAL_GROUPS
+#if defined(RT32_METAL_GROUPS) || defined(RT32_NATIVE_METAL)
     if (@available(macOS 13.0, *)) {
         const char *fx = getenv("RT32_METAL_FX");
         if (fx && !strcmp(fx, "1") && !getenv("RT32_NO_METALFX"))
             _spatial = [RT32Spatial new];
     }
 #endif
+#ifdef RT32_NATIVE_METAL
+    // Scene commands and the final pass must stay ordered without a CPU wait.
+    extern id<MTLCommandQueue> mt_scene_queue(void);
+    _queue = mt_scene_queue();
+#else
     _queue = [device newCommandQueue];
+#endif
     MTLSamplerDescriptor *sampler = [MTLSamplerDescriptor new];
     sampler.sAddressMode = MTLSamplerAddressModeClampToEdge;
     sampler.tAddressMode = MTLSamplerAddressModeClampToEdge;
@@ -97,7 +103,7 @@ static NSString *const present_source =
         return nil;
     commands.label = @"mac32 present";
     _usedMetalFX = NO;
-#ifdef RT32_METAL_GROUPS
+#if defined(RT32_METAL_GROUPS) || defined(RT32_NATIVE_METAL)
     if (@available(macOS 13.0, *)) {
         id<MTLTexture> scaled = [(RT32Spatial *)_spatial scale:source width:(NSUInteger)viewport.width
                                                        height:(NSUInteger)viewport.height commands:commands];
@@ -108,8 +114,12 @@ static NSString *const present_source =
         }
     }
 #endif
+#ifdef RT32_NATIVE_METAL
+    id<MTLTexture> inset = nil;
+#else
     extern volatile int host_present_count;
     id<MTLTexture> inset = rt32_live_encode(commands, host_present_count + 1);
+#endif
     id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
     if (!encoder)
         return nil;

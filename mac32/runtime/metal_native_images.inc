@@ -1,0 +1,453 @@
+// Guest rows use the lower edge as row zero. Keep that order in Metal
+// storage and invert clip Y in the vertex translation, then flip once at present.
+typedef struct {
+    GLenum min, mag, wrap[3], compareMode, compare;
+    float lodMin, lodMax, anisotropy;
+} MTFilter;
+
+@interface MTImage : NSObject {
+@public
+    id<MTLTexture> tex;
+    GLenum target, format;
+    MTFilter filter;
+    id<MTLSamplerState> sampling;
+    int maxLevel;
+    MTLTextureSwizzleChannels swizzle;
+    id<MTLTexture> view;
+}
+@end
+@implementation MTImage
+- (instancetype)init {
+    if ((self = [super init])) {
+        filter.min = GL_NEAREST_MIPMAP_LINEAR;
+        filter.mag = GL_LINEAR;
+        filter.lodMax = 1000;
+        filter.compare = GL_LEQUAL;
+        maxLevel = 1000;
+        swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed,MTLTextureSwizzleGreen,
+                                                 MTLTextureSwizzleBlue,MTLTextureSwizzleAlpha);
+    }
+    return self;
+}
+@end
+
+typedef struct {
+    GLuint name, level, layer;
+} MTAttachment;
+@interface MTTarget : NSObject {
+@public
+    MTAttachment colors[8], depth, stencil;
+    int read, draw[8];
+}
+@end
+@implementation MTTarget
+- (instancetype)init {
+    if ((self = [super init]))
+        for (int i = 1; i < 8; i++)
+            draw[i] = -1;
+    return self;
+}
+@end
+
+static MTTarget *readTarget, *drawTarget, *windowTarget;
+static GLuint currentUnit, renderbuffer, samplerUnits[32];
+static GLuint imageUnits[32][6];
+static unsigned unpackAlign = 4, packAlign = 4, unpackRow, unpackRows, unpackX, unpackY;
+
+static int targetIndex(GLenum target) {
+    switch (target) {
+    case GL_TEXTURE_2D: return 0;
+    case GL_TEXTURE_CUBE_MAP: return 1;
+    case GL_TEXTURE_3D: return 2;
+    case GL_TEXTURE_2D_ARRAY: return 3;
+    case GL_TEXTURE_2D_MULTISAMPLE: return 4;
+    case GL_TEXTURE_BUFFER: return 5;
+    default:
+        if (target >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && target <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z)
+            return 1;
+        stopMetal([NSString stringWithFormat:@"Texture target 0x%x", target]);
+    }
+}
+static MTImage *objectFor(NSMutableDictionary *pool, GLuint name) {
+    NSNumber *key = @(name);
+    if (!pool[key])
+        pool[key] = [MTImage new];
+    return pool[key];
+}
+static MTImage *imageFor(GLenum target) {
+    GLuint name = target == GL_RENDERBUFFER ? renderbuffer : imageUnits[currentUnit][targetIndex(target)];
+    return objectFor(images, name);
+}
+static unsigned cubeSlice(GLenum target) {
+    return target >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && target <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z
+        ? target - GL_TEXTURE_CUBE_MAP_POSITIVE_X : 0;
+}
+
+static MTLPixelFormat pixelFormat(GLenum f) {
+    switch (f) {
+    case GL_ALPHA: case GL_ALPHA8: return MTLPixelFormatA8Unorm;
+    case GL_LUMINANCE: case GL_LUMINANCE8: case GL_RED: case GL_R8: return MTLPixelFormatR8Unorm;
+    case GL_RG: case GL_RG8: case GL_LUMINANCE_ALPHA: return MTLPixelFormatRG8Unorm;
+    case GL_R16: return MTLPixelFormatR16Unorm;
+    case GL_RG16: return MTLPixelFormatRG16Unorm;
+    case GL_R16F: return MTLPixelFormatR16Float;
+    case GL_RG16F: return MTLPixelFormatRG16Float;
+    case GL_RGBA16F: return MTLPixelFormatRGBA16Float;
+    case GL_RGBA16: return MTLPixelFormatRGBA16Unorm;
+    case GL_R32F: return MTLPixelFormatR32Float;
+    case GL_RG32F: return MTLPixelFormatRG32Float;
+    case GL_RGBA32F: return MTLPixelFormatRGBA32Float;
+    case GL_R11F_G11F_B10F: return MTLPixelFormatRG11B10Float;
+    case GL_RGB10_A2: return MTLPixelFormatRGB10A2Unorm;
+    case GL_SRGB8: case GL_SRGB8_ALPHA8: return MTLPixelFormatBGRA8Unorm_sRGB;
+    case GL_RGB: case GL_RGBA: case GL_RGB8: case GL_RGBA8: case GL_BGRA: return MTLPixelFormatBGRA8Unorm;
+    case GL_DEPTH_COMPONENT: case GL_DEPTH_COMPONENT16: case GL_DEPTH_COMPONENT24:
+    case GL_DEPTH_COMPONENT32: case GL_DEPTH_COMPONENT32F: return MTLPixelFormatDepth32Float;
+    case GL_DEPTH_STENCIL: case GL_DEPTH24_STENCIL8: case GL_DEPTH32F_STENCIL8:
+        return MTLPixelFormatDepth32Float_Stencil8;
+    case GL_STENCIL_INDEX8: return MTLPixelFormatStencil8;
+    case 0x83F0: case 0x83F1: return MTLPixelFormatBC1_RGBA;
+    case 0x83F2: return MTLPixelFormatBC2_RGBA;
+    case 0x83F3: return MTLPixelFormatBC3_RGBA;
+    case 0x8C4C: case 0x8C4D: return MTLPixelFormatBC1_RGBA_sRGB;
+    case 0x8C4E: return MTLPixelFormatBC2_RGBA_sRGB;
+    case 0x8C4F: return MTLPixelFormatBC3_RGBA_sRGB;
+    case 0x8DBB: return MTLPixelFormatBC4_RUnorm;
+    case 0x8DBC: return MTLPixelFormatBC4_RSnorm;
+    case 0x8DBD: return MTLPixelFormatBC5_RGUnorm;
+    case 0x8DBE: return MTLPixelFormatBC5_RGSnorm;
+    default: stopMetal([NSString stringWithFormat:@"Unsupported internal format 0x%x", f]);
+    }
+}
+
+static void allocateImage(MTImage *im, GLenum target, GLenum format, unsigned w, unsigned h,
+                          unsigned z, unsigned samples) {
+    endPass();
+    MTLPixelFormat pixel = pixelFormat(format);
+    BOOL cube = target != GL_RENDERBUFFER && targetIndex(target) == 1;
+    if (im->tex && im->tex.width == w && im->tex.height == h && im->format == format &&
+        im->tex.sampleCount == MAX(1u,samples) && im->tex.depth == (target == GL_TEXTURE_3D ? z : 1) &&
+        im->tex.arrayLength == (target == GL_TEXTURE_2D_ARRAY ? z : 1) &&
+        (im->target == target || (cube && im->tex.textureType == MTLTextureTypeCube)))
+        return;
+    im->target = target;
+    im->format = format;
+    BOOL compressed = (format >= 0x83F0 && format <= 0x83F3) || (format >= 0x8C4C && format <= 0x8C4F) ||
+                      (format >= 0x8DBB && format <= 0x8DBE);
+    MTLTextureDescriptor *d = [MTLTextureDescriptor new];
+    d.textureType = cube ? MTLTextureTypeCube : target == GL_TEXTURE_3D ? MTLTextureType3D :
+                    target == GL_TEXTURE_2D_ARRAY ? MTLTextureType2DArray :
+                    samples > 1 ? MTLTextureType2DMultisample : MTLTextureType2D;
+    d.width = w;
+    d.height = h;
+    d.depth = target == GL_TEXTURE_3D ? z : 1;
+    d.arrayLength = target == GL_TEXTURE_2D_ARRAY ? z : 1;
+    d.pixelFormat = pixel;
+    d.sampleCount = MAX(samples, 1u);
+    d.storageMode = MTLStorageModePrivate;
+    d.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+    if (!compressed && pixel != MTLPixelFormatA8Unorm)
+        d.usage |= MTLTextureUsageRenderTarget;
+    if (samples <= 1 && target != GL_RENDERBUFFER)
+        d.mipmapLevelCount = 1 + (unsigned)floor(log2(MAX(MAX(w,h),d.depth)));
+    im->view = nil;
+    im->tex = [gpu newTextureWithDescriptor:d];
+    if (!im->tex)
+        stopMetal([NSString stringWithFormat:@"Texture creation failed %ux%ux%u format=0x%x", w,h,z,format]);
+}
+
+static unsigned unitBytes(MTLPixelFormat f) {
+    switch (f) {
+    case MTLPixelFormatR8Unorm: case MTLPixelFormatA8Unorm: case MTLPixelFormatStencil8: return 1;
+    case MTLPixelFormatRG8Unorm: case MTLPixelFormatR16Float: case MTLPixelFormatR16Unorm: return 2;
+    case MTLPixelFormatRGBA16Float: case MTLPixelFormatRGBA16Unorm: case MTLPixelFormatRG32Float:
+    case MTLPixelFormatBC1_RGBA: case MTLPixelFormatBC1_RGBA_sRGB:
+    case MTLPixelFormatBC4_RUnorm: case MTLPixelFormatBC4_RSnorm: return 8;
+    case MTLPixelFormatBC2_RGBA: case MTLPixelFormatBC2_RGBA_sRGB: case MTLPixelFormatBC3_RGBA:
+    case MTLPixelFormatBC3_RGBA_sRGB: case MTLPixelFormatBC5_RGUnorm: case MTLPixelFormatBC5_RGSnorm:
+    case MTLPixelFormatRGBA32Float: return 16;
+    default: return 4;
+    }
+}
+
+static void upload(CPU *c, BOOL sub, BOOL compressed, BOOL volume) {
+    GLenum target = ARG(0);
+    unsigned level = ARG(1);
+    unsigned pos = sub ? (volume ? 5 : 4) : 3;
+    unsigned x = sub ? ARG(2) : 0;
+    unsigned y = sub ? ARG(3) : 0;
+    unsigned z = sub && volume ? ARG(4) : 0;
+    unsigned w = ARG(pos), h = ARG(pos+1), depth = volume ? ARG(pos+2) : 1;
+    pos += volume ? 3 : 2;
+    if (!sub)
+        pos++;
+    GLenum format = sub || !compressed ? ARG(pos++) : ARG(2);
+    unsigned kind = ARG(pos++);
+    unsigned pointer = ARG(pos);
+    if (!w || !h || !depth)
+        return;
+    MTImage *im = imageFor(target);
+    if (!sub && !level)
+        allocateImage(im, target, ARG(2), w, h, depth, 1);
+    else if (!sub && !im->tex && level < 15) {
+        // Streaming textures can arrive smallest mip first.
+        allocateImage(im,target,ARG(2),w<<level,h<<level,target == GL_TEXTURE_3D ? depth<<level : depth,1);
+    }
+    GLuint pbo = bufferName(GL_PIXEL_UNPACK_BUFFER);
+    if (!pointer && !pbo)
+        return;
+    id<MTLTexture> tex = im->tex;
+    if (!tex || level >= tex.mipmapLevelCount || x+w > MAX(1ul,tex.width >> level) ||
+        y+h > MAX(1ul,tex.height >> level))
+        stopMetal(@"Texture upload outside the allocated mip chain");
+    unsigned rows = compressed ? (h+3)/4 : h;
+    unsigned bpp = unitBytes(tex.pixelFormat);
+    unsigned line = (compressed ? (w+3)/4 : w) * bpp;
+    unsigned channels = format == GL_RGBA || format == GL_BGRA ? 4 : format == GL_RGB || format == GL_BGR ? 3 :
+                        format == GL_RG || format == GL_LUMINANCE_ALPHA ? 2 : 1;
+    unsigned sourceBytes = compressed ? 0 : kind == GL_UNSIGNED_BYTE || kind == GL_BYTE ? channels :
+                           kind == GL_FLOAT ? channels*4 :
+                           kind == GL_HALF_FLOAT || kind == GL_UNSIGNED_SHORT || kind == GL_SHORT ? channels*2 : 4;
+    unsigned pitch = compressed ? line : ((unpackRow ?: w)*sourceBytes + unpackAlign-1) & ~(unpackAlign-1);
+    unsigned skip = compressed ? 0 : unpackY*pitch + unpackX*sourceBytes;
+    unsigned plane = (compressed ? rows : (unpackRows ?: rows))*pitch;
+    if (compressed && (uint64_t)plane*depth > kind)
+        stopMetal(@"Short compressed image");
+    if (pbo) {
+        MTGuestBuffer *b = bound(GL_PIXEL_UNPACK_BUFFER);
+        checkRange(b, pointer, skip+(depth-1)*plane+(rows-1)*pitch+(compressed ? line : w*sourceBytes));
+        pointer += b->address;
+    }
+    const uint8_t *src = G2H(pointer+skip);
+    unsigned aligned = (line+255u)&~255u;
+    id<MTLBuffer> staging = [gpu newBufferWithLength:(NSUInteger)aligned*rows*depth options:MTLResourceStorageModeShared];
+    if (!staging)
+        stopMetal(@"Staging allocation failed");
+    for (unsigned k = 0; k < depth; k++) {
+        for (unsigned row = 0; row < rows; row++) {
+            const uint8_t *in = src+k*plane+row*pitch;
+            uint8_t *out = (uint8_t *)staging.contents+(k*rows+row)*aligned;
+            if (!compressed && bpp == 4 && (kind == GL_UNSIGNED_BYTE || kind == GL_UNSIGNED_INT_8_8_8_8_REV) &&
+                (format == GL_RGBA || format == GL_RGB || format == GL_BGR)) {
+                for (unsigned j = 0; j < w; j++, in += sourceBytes, out += 4) {
+                    out[0] = in[format == GL_BGR ? 0 : 2];
+                    out[1] = in[1];
+                    out[2] = in[format == GL_BGR ? 2 : 0];
+                    out[3] = format == GL_RGBA ? in[3] : 255;
+                }
+            } else if (!compressed && kind == GL_FLOAT && bpp == channels*2) {
+                for (unsigned j = 0; j < w*channels; j++)
+                    ((__fp16 *)out)[j] = ((const float *)in)[j];
+            } else if (compressed || sourceBytes == bpp)
+                memcpy(out,in,line);
+            else
+                stopMetal([NSString stringWithFormat:@"Image conversion 0x%x/0x%x to 0x%x", format,kind,im->format]);
+        }
+    }
+    endPass();
+    id<MTLBlitCommandEncoder> blit = [batch() blitCommandEncoder];
+    BOOL array = target == GL_TEXTURE_2D_ARRAY;
+    for (unsigned i = 0; i < (array ? depth : 1); i++)
+        [blit copyFromBuffer:staging sourceOffset:i*aligned*rows sourceBytesPerRow:aligned
+         sourceBytesPerImage:volume && !array ? aligned*rows : 0 sourceSize:MTLSizeMake(w,h,array ? 1 : depth)
+         toTexture:tex destinationSlice:array ? z+i : cubeSlice(target) destinationLevel:level
+         destinationOrigin:MTLOriginMake(x,y,array ? 0 : z)];
+    [blit endEncoding];
+    uploads++;
+    uploadBytes += (uint64_t)line*rows*depth;
+    // Loading screens may upload thousands of mips without presenting.
+    // Bound the staging memory retained by unsubmitted command buffers.
+    static NSUInteger pending;
+    pending += staging.length;
+    if (pending >= 32u*1024*1024) {
+        submit(NO);
+        pending = 0;
+    }
+}
+ENTRY(TexImage2D) { upload(c, NO, NO, NO); }
+ENTRY(TexImage3D) { upload(c, NO, NO, YES); }
+ENTRY(TexSubImage2D) { upload(c, YES, NO, NO); }
+ENTRY(TexSubImage3D) { upload(c, YES, NO, YES); }
+ENTRY(CompressedTexImage2D) { upload(c, NO, YES, NO); }
+ENTRY(CompressedTexImage3D) { upload(c, NO, YES, YES); }
+ENTRY(CompressedTexSubImage2D) { upload(c, YES, YES, NO); }
+ENTRY(CompressedTexSubImage3D) { upload(c, YES, YES, YES); }
+ENTRY(GenTextures) { generate(c); }
+ENTRY(GenSamplers) { generate(c); }
+ENTRY(GenRenderbuffers) { generate(c); }
+ENTRY(GenFramebuffers) { generate(c); }
+ENTRY(DeleteTextures) { endPass(); discard(c, images); }
+ENTRY(DeleteRenderbuffers) { endPass(); discard(c, images); }
+ENTRY(DeleteSamplers) { discard(c, samplers); }
+ENTRY(DeleteFramebuffers) { endPass(); discard(c, targets); }
+ENTRY(ActiveTexture) {
+    if (ARG(0)-GL_TEXTURE0 >= 32)
+        stopMetal(@"Texture unit exceeds guest limit");
+    currentUnit = ARG(0)-GL_TEXTURE0;
+}
+ENTRY(BindTexture) { imageUnits[currentUnit][targetIndex(ARG(0))] = ARG(1); }
+ENTRY(BindSampler) {
+    if (ARG(0) < 32)
+        samplerUnits[ARG(0)] = ARG(1);
+}
+ENTRY(GenerateMipmap) {
+    endPass();
+    id<MTLBlitCommandEncoder> blit = [batch() blitCommandEncoder];
+    [blit generateMipmapsForTexture:imageFor(ARG(0))->tex];
+    [blit endEncoding];
+}
+ENTRY(TexImage2DMultisample) {
+    allocateImage(imageFor(ARG(0)), ARG(0), ARG(2), ARG(3), ARG(4), 1, ARG(1));
+}
+ENTRY(PixelStorei) {
+    switch (ARG(0)) {
+    case GL_UNPACK_ALIGNMENT: unpackAlign = ARG(1); break;
+    case GL_PACK_ALIGNMENT: packAlign = ARG(1); break;
+    case GL_UNPACK_ROW_LENGTH: unpackRow = ARG(1); break;
+    case GL_UNPACK_IMAGE_HEIGHT: unpackRows = ARG(1); break;
+    case GL_UNPACK_SKIP_PIXELS: unpackX = ARG(1); break;
+    case GL_UNPACK_SKIP_ROWS: unpackY = ARG(1); break;
+    }
+}
+static MTLSamplerAddressMode addressMode(GLenum mode) {
+    switch (mode) {
+    case GL_CLAMP_TO_BORDER: return MTLSamplerAddressModeClampToBorderColor;
+    case GL_CLAMP: case GL_CLAMP_TO_EDGE: return MTLSamplerAddressModeClampToEdge;
+    case GL_MIRRORED_REPEAT: return MTLSamplerAddressModeMirrorRepeat;
+    default: return MTLSamplerAddressModeRepeat;
+    }
+}
+static MTLCompareFunction compareFunction(GLenum f) {
+    return f >= GL_NEVER && f <= GL_ALWAYS ? (MTLCompareFunction)(f-GL_NEVER) : MTLCompareFunctionAlways;
+}
+static id<MTLSamplerState> samplingState(MTImage *im) {
+    if (im->sampling)
+        return im->sampling;
+    MTFilter f = im->filter;
+    MTLSamplerDescriptor *s = [MTLSamplerDescriptor new];
+    s.sAddressMode = addressMode(f.wrap[0]);
+    s.tAddressMode = addressMode(f.wrap[1]);
+    s.rAddressMode = addressMode(f.wrap[2]);
+    s.magFilter = f.mag == GL_LINEAR ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+    if (f.min == GL_LINEAR || f.min == GL_LINEAR_MIPMAP_LINEAR || f.min == GL_LINEAR_MIPMAP_NEAREST)
+        s.minFilter = MTLSamplerMinMagFilterLinear;
+    if (f.min == GL_LINEAR_MIPMAP_LINEAR || f.min == GL_NEAREST_MIPMAP_LINEAR)
+        s.mipFilter = MTLSamplerMipFilterLinear;
+    if (f.min == GL_LINEAR_MIPMAP_NEAREST || f.min == GL_NEAREST_MIPMAP_NEAREST)
+        s.mipFilter = MTLSamplerMipFilterNearest;
+    if (f.compareMode == GL_COMPARE_REF_TO_TEXTURE)
+        s.compareFunction = compareFunction(f.compare);
+    s.lodMinClamp = MAX(0,f.lodMin);
+    s.lodMaxClamp = MAX(s.lodMinClamp, MIN(f.lodMax,im->maxLevel));
+    s.maxAnisotropy = MAX(1, MIN(16,f.anisotropy));
+    im->sampling = [gpu newSamplerStateWithDescriptor:s];
+    return im->sampling;
+}
+static MTLTextureSwizzle swizzleComponent(GLenum v) {
+    switch (v) {
+    case GL_ONE: return MTLTextureSwizzleOne;
+    case GL_RED: return MTLTextureSwizzleRed;
+    case GL_GREEN: return MTLTextureSwizzleGreen;
+    case GL_BLUE: return MTLTextureSwizzleBlue;
+    case GL_ALPHA: return MTLTextureSwizzleAlpha;
+    default: return MTLTextureSwizzleZero;
+    }
+}
+static id<MTLTexture> sampledImage(MTImage *im) {
+    if (im->view)
+        return im->view;
+    id<MTLTexture> tex = im->tex;
+    MTLTextureSwizzleChannels s = im->swizzle;
+    if (s.red == MTLTextureSwizzleRed && s.green == MTLTextureSwizzleGreen &&
+        s.blue == MTLTextureSwizzleBlue && s.alpha == MTLTextureSwizzleAlpha)
+        return tex;
+    NSUInteger slices = tex.textureType == MTLTextureTypeCube ? 6 : tex.arrayLength;
+    im->view = [tex newTextureViewWithPixelFormat:tex.pixelFormat textureType:tex.textureType
+                       levels:NSMakeRange(0,tex.mipmapLevelCount) slices:NSMakeRange(0,slices) swizzle:s];
+    if (!im->view)
+        stopMetal(@"Unsupported texture swizzle");
+    return im->view;
+}
+static void parameter(MTImage *im, GLenum param, float v) {
+    im->sampling = nil;
+    if (param >= GL_TEXTURE_SWIZZLE_R && param <= GL_TEXTURE_SWIZZLE_A)
+        im->view = nil;
+    switch (param) {
+    case GL_TEXTURE_SWIZZLE_R: im->swizzle.red = swizzleComponent(v); break;
+    case GL_TEXTURE_SWIZZLE_G: im->swizzle.green = swizzleComponent(v); break;
+    case GL_TEXTURE_SWIZZLE_B: im->swizzle.blue = swizzleComponent(v); break;
+    case GL_TEXTURE_SWIZZLE_A: im->swizzle.alpha = swizzleComponent(v); break;
+    case GL_TEXTURE_MIN_FILTER: im->filter.min = v; break;
+    case GL_TEXTURE_MAG_FILTER: im->filter.mag = v; break;
+    case GL_TEXTURE_WRAP_S: im->filter.wrap[0] = v; break;
+    case GL_TEXTURE_WRAP_T: im->filter.wrap[1] = v; break;
+    case GL_TEXTURE_WRAP_R: im->filter.wrap[2] = v; break;
+    case GL_TEXTURE_COMPARE_MODE: im->filter.compareMode = v; break;
+    case GL_TEXTURE_COMPARE_FUNC: im->filter.compare = v; break;
+    case GL_TEXTURE_MIN_LOD: im->filter.lodMin = v; break;
+    case GL_TEXTURE_MAX_LOD: im->filter.lodMax = v; break;
+    case GL_TEXTURE_MAX_LEVEL: im->maxLevel = v; break;
+    case 0x84FE: im->filter.anisotropy = v; break;
+    }
+}
+ENTRY(TexParameteri) { parameter(imageFor(ARG(0)), ARG(1), (int)ARG(2)); }
+ENTRY(TexParameterf) { parameter(imageFor(ARG(0)), ARG(1), ARGF(2)); }
+ENTRY(TexParameteriv) {
+    if (ARG(1) == GL_TEXTURE_SWIZZLE_RGBA) {
+        for (unsigned i = 0; i < 4; i++)
+            parameter(imageFor(ARG(0)),GL_TEXTURE_SWIZZLE_R+i,rd32(ARG(2)+4*i));
+    } else
+        parameter(imageFor(ARG(0)),ARG(1),(int)rd32(ARG(2)));
+}
+ENTRY(TexParameterfv) { parameter(imageFor(ARG(0)), ARG(1), rdf(ARG(2))); }
+ENTRY(SamplerParameteri) { parameter(objectFor(samplers, ARG(0)), ARG(1), (int)ARG(2)); }
+ENTRY(SamplerParameterf) { parameter(objectFor(samplers, ARG(0)), ARG(1), ARGF(2)); }
+ENTRY(SamplerParameterfv) { parameter(objectFor(samplers, ARG(0)), ARG(1), rdf(ARG(2))); }
+ENTRY(BindRenderbuffer) { renderbuffer = ARG(1); }
+ENTRY(RenderbufferStorage) { allocateImage(imageFor(ARG(0)), ARG(0), ARG(1), ARG(2), ARG(3), 1, 1); }
+ENTRY(RenderbufferStorageMultisample) {
+    allocateImage(imageFor(ARG(0)), ARG(0), ARG(2), ARG(3), ARG(4), 1, ARG(1));
+}
+ENTRY(BindFramebuffer) {
+    NSNumber *key = @(ARG(1));
+    if (!targets[key])
+        targets[key] = [MTTarget new];
+    MTTarget *t = targets[key];
+    if (ARG(0) != GL_READ_FRAMEBUFFER && t != drawTarget) {
+        endPass();
+        drawTarget = t;
+    }
+    if (ARG(0) != GL_DRAW_FRAMEBUFFER)
+        readTarget = t;
+}
+static void attach(GLenum target, GLenum point, GLuint name, GLuint level, GLuint layer) {
+    endPass();
+    MTTarget *t = target == GL_READ_FRAMEBUFFER ? readTarget : drawTarget;
+    MTAttachment a = {name,level,layer};
+    if (point >= GL_COLOR_ATTACHMENT0 && point < GL_COLOR_ATTACHMENT0+8)
+        t->colors[point-GL_COLOR_ATTACHMENT0] = a;
+    if (point == GL_DEPTH_ATTACHMENT || point == GL_DEPTH_STENCIL_ATTACHMENT)
+        t->depth = a;
+    if (point == GL_STENCIL_ATTACHMENT || point == GL_DEPTH_STENCIL_ATTACHMENT)
+        t->stencil = a;
+}
+ENTRY(FramebufferTexture2D) { attach(ARG(0),ARG(1),ARG(3),ARG(4),cubeSlice(ARG(2))); }
+ENTRY(FramebufferTextureLayer) { attach(ARG(0),ARG(1),ARG(2),ARG(3),ARG(4)); }
+ENTRY(FramebufferRenderbuffer) { attach(ARG(0),ARG(1),ARG(3),0,0); }
+static int colorIndex(unsigned token) {
+    if (token == GL_NONE)
+        return -1;
+    return token >= GL_COLOR_ATTACHMENT0 && token < GL_COLOR_ATTACHMENT0+8 ? token-GL_COLOR_ATTACHMENT0 : 0;
+}
+ENTRY(ReadBuffer) { readTarget->read = colorIndex(ARG(0)); }
+ENTRY(DrawBuffer) {
+    endPass();
+    drawTarget->draw[0] = colorIndex(ARG(0));
+    for (int i = 1; i < 8; i++)
+        drawTarget->draw[i] = -1;
+}
+ENTRY(DrawBuffers) {
+    endPass();
+    for (int i = 0; i < 8; i++)
+        drawTarget->draw[i] = i < ARG(0) ? colorIndex(rd32(ARG(1)+4*i)) : -1;
+}

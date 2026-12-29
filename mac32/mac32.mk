@@ -37,7 +37,9 @@ CFLAGS += -DRECOMP_IR
 endif
 
 # Keep the draw queue and its barriers out of existing builds.
-ifeq ($(METAL_GROUPS),1)
+ifeq ($(NATIVE_METAL),1)
+CFLAGS += -DRT32_NATIVE_METAL
+else ifeq ($(METAL_GROUPS),1)
 CFLAGS += -DRT32_METAL_GROUPS
 endif
 
@@ -62,7 +64,13 @@ ifeq ($(FFMPEG),1)
 FFMPEG_CFLAGS := $(shell pkg-config --cflags libavcodec libavformat libavutil) -DHAVE_FFMPEG
 FFMPEG_LIBS   := $(shell pkg-config --libs libavcodec libavformat libavutil)
 endif
+ifeq ($(NATIVE_METAL),1)
+M32_RT := $(filter-out gl.c,$(M32_RT))
+RT_OBJ = $(patsubst %.c,$(BUILD)/m32/%.o,$(M32_RT)) $(BUILD)/m32/host.o $(BUILD)/m32/pad.o \
+         $(BUILD)/m32/metal_present.o $(BUILD)/m32/metal_native.o
+else
 RT_OBJ  = $(patsubst %.c,$(BUILD)/m32/%.o,$(M32_RT)) $(BUILD)/m32/host.o $(BUILD)/m32/metal_present.o $(BUILD)/m32/metal_export.o $(BUILD)/m32/metal_live.o $(BUILD)/m32/pad.o $(BUILD)/gl_gen.o
+endif
 # with HOST_OS=sdl3: mac32's window is its own (runtime/host.m, AppKit), and SDL's mouse capture and dialogs need
 # SDL's windows and event loop
 HOST_KEEP_NATIVE = mouse dialog
@@ -83,6 +91,13 @@ $(BUILD)/m32/%.o: $(M32)/runtime/%.c $(M32_RT_HDR)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 $(BUILD)/m32/bink.o: CFLAGS += $(FFMPEG_CFLAGS)
+# Embed the translator so launch from Finder is independent of the working directory.
+$(BUILD)/m32/metal_compiler_bytes.h: $(M32)/runtime/metal_compiler.py
+	@mkdir -p $(@D)
+	cd "$(M32)/runtime" && xxd -i metal_compiler.py > "$(abspath $@).tmp"
+	mv "$@.tmp" "$@"
+$(BUILD)/m32/metal_native.o: $(M32)/runtime/metal_native.m $(BUILD)/m32/metal_compiler_bytes.h $(M32_RT_HDR)
+	$(CC) $(CFLAGS) -I$(BUILD)/m32 -fobjc-arc -c $< -o $@
 $(BUILD)/m32/metal_present.o $(BUILD)/m32/metal_export.o $(BUILD)/m32/metal_live.o: $(BUILD)/m32/%.o: $(M32)/runtime/%.m $(M32_RT_HDR)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -fobjc-arc -c $< -o $@
@@ -104,10 +119,16 @@ $(BUILD)/libgame32.a: $(GEN_OBJ)
 # Metal + MetalFX + IOSurface + QuartzCore were added for the MetalFX upscaler in runtime/host.m
 # (IOSurface = memory shared between OpenGL and Metal; QuartzCore = CAMetalLayer). MetalFX exists on macOS 13+ only;
 # with MACOS_MIN below 13 the linker weak-links it and host.m checks @available before using it.
+ifeq ($(NATIVE_METAL),1)
+FRAMEWORKS = -framework CoreFoundation -framework ApplicationServices -framework Cocoa -framework Carbon \
+             -framework AudioToolbox -framework CoreAudio -framework Metal -framework MetalFX \
+             -framework QuartzCore -framework GameController -framework CoreHaptics
+else
 FRAMEWORKS = -framework CoreFoundation -framework ApplicationServices -framework Cocoa -framework Carbon -framework OpenGL \
              -framework AudioToolbox -framework CoreAudio \
              -framework Metal -framework MetalFX -framework IOSurface -framework QuartzCore \
              -framework GameController -framework CoreHaptics
+endif
 $(BUILD)/$(APP_NAME): $(BUILD)/libgame32.a $(RT_OBJ) $(GAME_OBJ)
 	$(CC) $(CFLAGS) $(RT_OBJ) $(GAME_OBJ) $(BUILD)/libgame32.a -lz -lc++ $(FFMPEG_LIBS) $(FRAMEWORKS) $(HOST_LIBS) -o $@
 app: $(BUILD)/$(APP_NAME)

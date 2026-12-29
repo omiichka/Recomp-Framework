@@ -577,7 +577,11 @@ void I__CGDisplaySwitchToMode(CPU *c) {
     RET(0);
 }
 void I__CGDisplayIDToOpenGLDisplayMask(CPU *c) {
+#ifdef RT32_NATIVE_METAL
+    RET(1);
+#else
     RET(CGDisplayIDToOpenGLDisplayMask(HDID(ARG(0))));
+#endif
 }
 void I__CGCaptureAllDisplays(CPU *c) {
     fprintf(stderr, "[cf] CGCaptureAllDisplays\n");
@@ -2530,6 +2534,47 @@ void I__IOHIDValueGetIntegerValue(CPU *c) {   // CFIndex (32-bit)
 
 // ---------- CGL: the engine tries to create its own context; we hand it the host's (guest handle 1, see gl.c)
 // Untested. Renderer info is passed through to the real GPU so VRAM/renderer queries see real values.
+#ifdef RT32_NATIVE_METAL
+// Only the guest owns a context handle. Renderer queries describe the single
+// Metal adapter. These property IDs are part of the guest's Carbon ABI.
+enum {
+    mtGuestRPAccelerated = 73, mtGuestRPWindow = 80, mtGuestRPDisplayMask = 84,
+    mtGuestRPVideoMemory = 120, mtGuestRPTextureMemory = 121, mtGuestRPOnline = 129,
+    mtGuestRPVideoMemoryMegabytes = 131, mtGuestRPTextureMemoryMegabytes = 132
+};
+void I__CGLQueryRendererInfo(CPU *c) {
+    if (ARG(1))
+        wr32(ARG(1), 1);
+    if (ARG(2))
+        wr32(ARG(2), 1);
+    RET(0);
+}
+void I__CGLDescribeRenderer(CPU *c) {
+    uint32_t value = 0;
+    switch (ARG(2)) {
+    case mtGuestRPVideoMemory:
+    case mtGuestRPTextureMemory:
+        value = 1024u * 1024 * 1024;
+        break;
+    case mtGuestRPVideoMemoryMegabytes:
+    case mtGuestRPTextureMemoryMegabytes:
+        value = 1024;
+        break;
+    case mtGuestRPAccelerated:
+    case mtGuestRPOnline:
+    case mtGuestRPWindow:
+    case mtGuestRPDisplayMask:
+        value = 1;
+        break;
+    }
+    if (ARG(3))
+        wr32(ARG(3), value);
+    RET(0);
+}
+void I__CGLDestroyRendererInfo(CPU *c) {
+    RET(0);
+}
+#else
 #include <OpenGL/OpenGL.h>
 #define NREND 16
 static CGLRendererInfoObj rendtab[NREND];
@@ -2600,6 +2645,7 @@ void I__CGLDestroyRendererInfo(CPU *c) {
     }
     RET(0);
 }
+#endif
 void I__CGLChoosePixelFormat(CPU *c) {
     {
         uint32_t attributes = ARG(0);
@@ -2626,6 +2672,42 @@ void I__CGLCreateContext(CPU *c) {   // the host's context is already current
         wr32(ARG(2), 1);
     RET(0);
 }
+#ifdef RT32_NATIVE_METAL
+static _Thread_local uint32_t current_context = 1;
+static int swap_interval = 1;
+void I__CGLSetCurrentContext(CPU *c) {
+    current_context = ARG(0);
+    RET(0);
+}
+void I__CGLGetCurrentContext(CPU *c) {
+    RET(current_context);
+}
+void I__CGLGetParameter(CPU *c) {
+    if (ARG(2))
+        wr32(ARG(2), swap_interval);
+    RET(0);
+}
+void I__CGLSetParameter(CPU *c) {
+    if (ARG(1) == 222 && ARG(2))
+        swap_interval = rd32(ARG(2));
+    RET(0);
+}
+void I__CGLDestroyContext(CPU *c) {
+    current_context = 0;
+    RET(0);
+}
+void I__CGLEnable(CPU *c) {
+    RET(0);
+}
+void I__CGLDisable(CPU *c) {
+    RET(0);
+}
+void I__CGLIsEnabled(CPU *c) {
+    if (ARG(2))
+        wr32(ARG(2), 0);
+    RET(0);
+}
+#else
 void *host_cgl_context(void);
 // guest handle 1 == the host's context; bind it on this thread (the render thread)
 void I__CGLSetCurrentContext(CPU *c) {
@@ -2656,6 +2738,7 @@ void I__CGLIsEnabled(CPU *c) {   // (ctx, cap, GLint *enable)
         wr32(ARG(2), (uint32_t)enabled);
     RET((uint32_t)err);
 }
+#endif
 void I__CGLSetOption(CPU *c) {
     RET(0);
 }

@@ -17,6 +17,9 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <MetalFX/MetalFX.h>
+#ifdef RT32_NATIVE_METAL
+#import "metal_native.h"
+#else
 #import <IOSurface/IOSurface.h>
 #import <OpenGL/CGLIOSurface.h>
 #import <OpenGL/gl.h>
@@ -24,6 +27,7 @@
 #import <OpenGL/glext.h>
 #define GL_DO_NOT_WARN_IF_MULTI_GL_VERSION_HEADERS_INCLUDED
 #import <OpenGL/gl3.h>
+#endif
 #include "rt.h"
 #include "tables.h"
 #include "host/dialog.h"
@@ -43,6 +47,20 @@ static char resources_dir[2048];
 const char *host_resources_dir(void) {
     return resources_dir;
 }
+#ifdef RT32_NATIVE_METAL
+static id host_pace_link;
+static float host_pace_top;
+volatile float host_screen_step_ms = 16.67f;
+volatile int host_present_count;
+static int host_back_w, host_back_h;
+extern volatile float host_gpu_ms;
+extern volatile int gl_engine_w, gl_engine_h;
+void host_present(void) {
+    @autoreleasepool {
+        mt_present(++host_present_count);
+    }
+}
+#else
 // GL profile the game expects (e.g. 0x3200 = 3.2 Core). A game32.c that needs a core context defines this symbol.
 __attribute__((weak)) int game32_gl_profile = 0;
 // The one real GL context. The game may render on its own thread: CGLSetCurrentContext / makeCurrentContext from the
@@ -1099,6 +1117,7 @@ void host_present(void) {
     swap_buffers(context);
     probe_after_swap();
 }
+#endif
 
 static BOOL game_wants_system_cursor;   // set by the game through host_show_cursor
 static NSView *game_view;
@@ -1124,8 +1143,10 @@ static void hud_update(void) {
         return;
     extern volatile int gl_engine_w;
     extern volatile int gl_engine_h;
+#ifndef RT32_NATIVE_METAL
     extern volatile int host_mfx_active;
     extern volatile uint32_t host_mfx_us;
+#endif
     extern uint32_t rt_heap_used_mb(void);
     double footprint_gb = 0;
     task_vm_info_data_t vm_info;
@@ -1137,6 +1158,10 @@ static void hud_update(void) {
     int back_height = host_back_h;
     int engine_width = gl_engine_w;
     int engine_height = gl_engine_h;
+#ifdef RT32_NATIVE_METAL
+    NSString *resolution = [NSString stringWithFormat:@"%dx%d -> %dx%d Metal%@", engine_width, engine_height,
+                            back_width, back_height, mt_used_fx() ? @" + MetalFX" : @""];
+#else
     NSString *resolution =
         (engine_width == back_width && engine_height == back_height)
             ? [NSString stringWithFormat:@"%dx%d native", engine_width, engine_height]
@@ -1151,6 +1176,7 @@ static void hud_update(void) {
         resolution = [NSString stringWithFormat:@"%dx%d -> %ux%u %@%@", engine_width, engine_height,
                                                 (unsigned)(extent >> 32), (unsigned)extent, route, scale];
     }
+#endif
     hud_label.stringValue = [NSString
         stringWithFormat:
             @" %3.0f fps   %.1f ms   worst %.0f ms   GPU %.1f ms \n %@ \n memory %.1f GB   game heap %u / 3328 MB ",
@@ -1245,7 +1271,11 @@ void host_show_cursor(int show) {
     });
 }
 
+#ifdef RT32_NATIVE_METAL
+@interface RT32View : NSView
+#else
 @interface RT32View : NSOpenGLView
+#endif
 @property(strong) NSTimer *timer;
 @end
 
@@ -1254,6 +1284,7 @@ void host_show_cursor(int show) {
     return YES;
 }
 
+#ifndef RT32_NATIVE_METAL
 - (void)prepareOpenGL {
     [super prepareOpenGL];
     GLint swap = 1;
@@ -1266,9 +1297,14 @@ void host_show_cursor(int show) {
     // CGLSetParameter/flush calls need that same lock (deadlock seen with a startup movie playing).
     [self performSelector:@selector(startEngine) withObject:nil afterDelay:0];
 }
+#endif
 
 - (void)startEngine {
+#ifdef RT32_NATIVE_METAL
+    [self updateSurfaceMapping];
+#else
     [[self openGLContext] makeCurrentContext];
+#endif
     if (!game32_start(game_cpu)) {
         fprintf(stderr, "[host] the game failed to start\n");
         [NSApp terminate:nil];
@@ -1339,10 +1375,14 @@ void host_show_cursor(int show) {
             }
         }
     }
+#ifdef RT32_NATIVE_METAL
+    [self frameStep];
+#else
     if (host_gl_offthread)
         [self frameStep];
     else
         [self setNeedsDisplay:YES];
+#endif
 }
 
 // Map the engine's resolution onto the real drawable (uniform scale, centered) and clear the bars.
@@ -1359,6 +1399,9 @@ void host_show_cursor(int show) {
     gl_win_off_y = (float)((drawable.height - engine_height * scale) / 2);
     host_back_w = (int)drawable.width;
     host_back_h = (int)drawable.height;
+#ifdef RT32_NATIVE_METAL
+    mt_resize(host_back_w, host_back_h);
+#else
     if (host_gl_offthread)
         return;   // the render thread owns the context: no GL from here
     // clear the bars without disturbing GL state the engine has cached
@@ -1384,6 +1427,7 @@ void host_show_cursor(int show) {
         glEnable(GL_SCISSOR_TEST);
     if (framebuffer)
         glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)framebuffer);
+#endif
 }
 
 // Follow the game's own fullscreen setting (only when it changes, so the green button keeps working).
@@ -1420,8 +1464,10 @@ void host_show_cursor(int show) {
     if (shrink < 1)
         fprintf(stderr, "[host] %gx%g does not fit the screen; window scaled by %.2f\n", width, height, shrink);
     [window center];
+#ifndef RT32_NATIVE_METAL
     // tell the GL context its surface changed size now (locked override below), not at some later moment
     [self update];
+#endif
     [self updateTrackingAreas];
     [window invalidateCursorRectsForView:self];
 }
@@ -1489,10 +1535,12 @@ static void confine_pointer(NSWindow *window) {
     if (scripted())
         return;
     [self moveTo:event];
+#ifndef RT32_NATIVE_METAL
     if (down && capture_armed) {
         capture_armed = 0;
         host_capture_request = 1;
     }
+#endif
     game32_mouse_button(game_cpu, button, down, (int)[event clickCount]);
     rt_carbon_mouse(down ? 1 : 2, last_lx, last_ly, 0, 0, button, (int)[event clickCount], 0,
                     carbon_mods([event modifierFlags]));
@@ -1559,6 +1607,7 @@ static void confine_pointer(NSWindow *window) {
         hud_toggle();
         return;
     }
+#ifndef RT32_NATIVE_METAL
     if ([event keyCode] == 101 && rt32_game.metalfx) {
         host_mfx_off = !host_mfx_off;
         fprintf(stderr, "[mfx] F9: switched to %s at present #%d\n", host_mfx_off ? "PLAIN STRETCH" : (metal_requested ? "METAL" : "METALFX"),
@@ -1576,6 +1625,7 @@ static void confine_pointer(NSWindow *window) {
         capture_armed = 0;
         host_capture_request = 1;
     }
+#endif
     rt_hid_key_event([event keyCode], 1);
     {
         NSString *characters = [event characters];
@@ -1613,6 +1663,7 @@ static void confine_pointer(NSWindow *window) {
 }
 
 // AppKit calls these on the main thread whenever the surface changes. Serialise with the render thread's GL calls.
+#ifndef RT32_NATIVE_METAL
 - (void)update {
     if (host_ctx)
         CGLLockContext(host_ctx);
@@ -1631,9 +1682,12 @@ static void confine_pointer(NSWindow *window) {
     if (!host_gl_offthread)
         [self frameStep];
 }
+#endif
 - (void)frameStep {
+#ifndef RT32_NATIVE_METAL
     if (!host_gl_offthread)
         [[self openGLContext] makeCurrentContext];
+#endif
     {   // tell the game when its window gains or loses focus (it enables mouse input only while active)
         extern void rt_carbon_window(int active);
         static int was_active = -1;
@@ -1757,6 +1811,7 @@ static void confine_pointer(NSWindow *window) {
     static int frame = 0;
     frame++;
     [self scriptedInput:frame];
+#ifndef RT32_NATIVE_METAL
     if (getenv("RT32_TRACE_GL"))
         fprintf(stderr, "[host] ---- end of frame %d ----\n", frame);
     const char *shots = getenv("RT32_SHOT");
@@ -1798,6 +1853,7 @@ static void confine_pointer(NSWindow *window) {
             free(pixels);
         }
     }
+#endif
     const char *exit_after = getenv("RT32_EXIT_AFTER");
     if (exit_after && frame >= atoi(exit_after)) {
         fprintf(stderr, "[host] exiting after %d frames\n", frame);
@@ -1811,6 +1867,7 @@ static void confine_pointer(NSWindow *window) {
 @end
 @implementation RT32AppDelegate
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
+#ifndef RT32_NATIVE_METAL
     NSOpenGLPixelFormatAttribute attributes[] = { NSOpenGLPFAOpenGLProfile,
                                                   game32_gl_profile ? (NSOpenGLPixelFormatAttribute)game32_gl_profile
                                                                     : NSOpenGLProfileVersionLegacy,
@@ -1826,6 +1883,7 @@ static void confine_pointer(NSWindow *window) {
                                                   8,
                                                   0 };
     NSOpenGLPixelFormat *pixel_format = [[NSOpenGLPixelFormat alloc] initWithAttributes:attributes];
+#endif
     NSRect frame =
         NSMakeRect(0, 0, rt32_game.width > 0 ? rt32_game.width : 1024, rt32_game.height > 0 ? rt32_game.height : 768);
     self.window = [[NSWindow alloc]
@@ -1837,14 +1895,31 @@ static void confine_pointer(NSWindow *window) {
     self.window.delegate = self;
     self.window.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
     self.window.styleMask |= NSWindowStyleMaskResizable;
+#ifdef RT32_NATIVE_METAL
+    RT32View *view = [[RT32View alloc] initWithFrame:frame];
+    setenv("RT32_HUD", "1", 0);
+    CAMetalLayer *layer = [CAMetalLayer layer];
+    if (!mt_start(layer)) {
+        fprintf(stderr, "[metal-fatal] could not initialize renderer\n");
+        [NSApp terminate:nil];
+        return;
+    }
+    view.wantsLayer = YES;
+    view.layer = layer;
+#else
     RT32View *view = [[RT32View alloc] initWithFrame:frame pixelFormat:pixel_format];
     view.wantsBestResolutionOpenGLSurface = YES;   // full-resolution GL surface; engine sizes are backing pixels
+#endif
     self.window.contentView = view;
     [self.window center];
     [self.window makeKeyAndOrderFront:nil];
     [self.window makeFirstResponder:view];
     game_view = view;
+#ifdef RT32_NATIVE_METAL
+    [view performSelector:@selector(startEngine) withObject:nil afterDelay:0];
+#else
     mfx_make_view(view);
+#endif
     {
         const char *hud = getenv("RT32_HUD");
         if (hud && atoi(hud))
