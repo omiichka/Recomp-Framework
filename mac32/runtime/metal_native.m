@@ -12,6 +12,7 @@
 #include "tables.h"
 #include "game32.h"
 #undef C
+#include <errno.h>
 #include <math.h>
 #include <pthread.h>
 #include <unistd.h>
@@ -83,9 +84,12 @@ static void stopMetal(NSString *reason) {
 }
 
 #include "metal_native_stream.inc"
+#include "metal_native_schedule.inc"
 
 static id<MTLCommandBuffer> batch(void) {
     if (!commands) {
+        if (scheduleMetal)
+            acquireFrameSlot();
         commands = [queue commandBuffer];
         if (!commands)
             stopMetal(@"Could not allocate scene command buffer");
@@ -97,6 +101,10 @@ static id<MTLCommandBuffer> batch(void) {
 static void endPass(void) {
     [encoder endEncoding];
     encoder = nil;
+    if (scheduleMetal) {
+        visibilityPage = nil;
+        nextVisibility = 0;
+    }
 }
 
 static void checkCommands(id<MTLCommandBuffer> completed) {
@@ -106,7 +114,15 @@ static void checkCommands(id<MTLCommandBuffer> completed) {
 
 #include "metal_native_timing.inc"
 
-static id<MTLCommandBuffer> submit(BOOL wait) {
+// Scheduled fences hold a completion group, so they never pin a drawable
+// or retain all the resources from the last command buffer.
+static id submit(BOOL wait) {
+    if (scheduleMetal && !commands && lastCompletion) {
+        queueStats.empty++;
+        if (wait)
+            awaitCompletion(lastCompletion, DISPATCH_TIME_FOREVER, &queueStats.finishNs);
+        return lastCompletion;
+    }
     endPass();
     id<MTLCommandBuffer> work = batch();
     if (batchMode) {
@@ -122,6 +138,11 @@ static id<MTLCommandBuffer> submit(BOOL wait) {
     [work commit];
     stats.submitNs += host_uptime_ns() - before;
     commands = nil;
+    if (scheduleMetal) {
+        if (wait)
+            awaitCompletion(lastCompletion, DISPATCH_TIME_FOREVER, &queueStats.finishNs);
+        return lastCompletion;
+    }
     if (wait)
         waitForWork(work);
     return work;

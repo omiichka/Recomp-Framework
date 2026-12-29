@@ -106,7 +106,28 @@ ENTRY(FenceSync) {
     RETURN(name);
 }
 ENTRY(DeleteSync) { [fences removeObjectForKey:@(ARG(0))]; }
+static GLenum waitScheduledFence(dispatch_group_t done, uint64_t timeout) {
+    if (!done)
+        return GL_WAIT_FAILED;
+    if (!timeout)
+        queueStats.fencePolls++;
+    if (signaled(done))
+        return GL_ALREADY_SIGNALED;
+    if (!timeout)
+        return GL_TIMEOUT_EXPIRED;
+    dispatch_time_t deadline = DISPATCH_TIME_FOREVER;
+    if (timeout != UINT64_MAX)
+        deadline = dispatch_time(DISPATCH_TIME_NOW, MIN(timeout, (uint64_t)INT64_MAX));
+    unsigned before = stats.syncCount;
+    BOOL finished = awaitCompletion(done, deadline, &queueStats.fenceNs);
+    queueStats.fenceWaits += stats.syncCount - before;
+    return finished ? GL_CONDITION_SATISFIED : GL_TIMEOUT_EXPIRED;
+}
 ENTRY(ClientWaitSync) {
+    if (scheduleMetal) {
+        uint64_t limit = ARG(2) | ((uint64_t)ARG(3) << 32);
+        RETURN(waitScheduledFence(fences[@(ARG(0))], limit));
+    }
     id<MTLCommandBuffer> f = fences[@(ARG(0))];
     if (!f)
         RETURN(GL_WAIT_FAILED);
@@ -136,6 +157,8 @@ ENTRY(GenFencesAPPLE) { generate(c); }
 ENTRY(DeleteFencesAPPLE) { discard(c,fences); }
 ENTRY(SetFenceAPPLE) { fences[@(ARG(0))] = submit(NO); }
 ENTRY(TestFenceAPPLE) {
+    if (scheduleMetal)
+        RETURN(waitScheduledFence(fences[@(ARG(0))], 0) == GL_ALREADY_SIGNALED);
     id<MTLCommandBuffer> f = fences[@(ARG(0))];
     RETURN(f.status == MTLCommandBufferStatusCompleted);
 }
@@ -143,12 +166,20 @@ ENTRY(FinishObjectAPPLE) { submit(YES); }
 ENTRY(GenQueriesARB) { generate(c); }
 ENTRY(DeleteQueriesARB) { discard(c,queries); }
 ENTRY(BeginQueryARB) {
+    if (scheduleMetal) {
+        beginVisibility(ARG(1));
+        return;
+    }
     endPass();
     visibility = [gpu newBufferWithLength:8 options:MTLResourceStorageModeShared];
     memset(visibility.contents,0,8);
     currentQuery = ARG(1);
 }
 ENTRY(EndQueryARB) {
+    if (scheduleMetal) {
+        endVisibility();
+        return;
+    }
     endPass();
     if (visibility) {
         queries[@(currentQuery)] = @[visibility, batch()];
@@ -156,6 +187,11 @@ ENTRY(EndQueryARB) {
     }
 }
 ENTRY(GetQueryObjectuivARB) {
+    if (scheduleMetal) {
+        BOOL result = visibilityResult(ARG(0), ARG(1) == GL_QUERY_RESULT_AVAILABLE);
+        OUT(2, result);
+        return;
+    }
     NSArray *q = queries[@(ARG(0))];
     if (!q) {
         OUT(2,0);
@@ -274,6 +310,7 @@ BOOL mt_start(CAMetalLayer *layer) {
     idlePages[0] = [NSMutableArray array];
     idlePages[1] = [NSMutableArray array];
     if (batchMode) {
+        configureSchedule();
         openPipelineCache();
         fprintf(stderr, "[metal-batch] workers=%u encoder_cache=1 frame_timing=1\n", PairWorkers);
     }

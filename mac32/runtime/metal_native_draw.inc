@@ -67,12 +67,14 @@ static void attachPass(MTLRenderPassAttachmentDescriptor *d, MTAttachment a, BOO
 }
 static id<MTLBuffer> visibility;
 static GLuint currentQuery;
+#include "metal_native_visibility.inc"
+
 static unsigned passWidth, passHeight;
 static void startPass(unsigned colorBits, BOOL z, BOOL stencil) {
     if (encoder)
         return;
     MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
-    d.visibilityResultBuffer = visibility;
+    d.visibilityResultBuffer = scheduleMetal ? beginVisibilityPage() : visibility;
     MTAttachment extent = drawTarget->depth;
     for (unsigned i = 0; i < 8; i++) {
         MTAttachment a = colorAt(drawTarget,drawTarget->draw[i]);
@@ -105,7 +107,9 @@ static void startPass(unsigned colorBits, BOOL z, BOOL stencil) {
     if (!encoder)
         stopMetal(@"Failed to start render pass");
     resetEncoderState();
-    if (visibility)
+    if (scheduleMetal && activeVisibility)
+        encodeVisibility();
+    else if (visibility)
         [encoder setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:0];
 }
 static void clearAttachments(unsigned colors, BOOL depth, BOOL stencil) {
@@ -632,7 +636,12 @@ static void readback(id<MTLTexture> tex,unsigned level,unsigned slice,unsigned x
                sourceSize:MTLSizeMake(w,h,1) toBuffer:data destinationOffset:0
                destinationBytesPerRow:aligned destinationBytesPerImage:0];
     [blit endEncoding];
-    submit(YES);
+    if (scheduleMetal) {
+        dispatch_group_t transfer = submit(NO);
+        awaitCompletion(transfer, DISPATCH_TIME_FOREVER, &queueStats.readbackNs);
+    } else {
+        submit(YES);
+    }
     for (unsigned row = 0; row < rows; row++) {
         uint8_t *dst = G2H(pointer+row*pitch);
         memcpy(dst,(uint8_t *)data.contents+row*aligned,line);
@@ -688,6 +697,8 @@ void mt_present(unsigned frame) {
         source = firstLevel ?: source;
     }
 #endif
+    if (scheduleMetal)
+        acquireFrameSlot();
     submit(NO);
     uint64_t drawableStart = host_uptime_ns();
     id<CAMetalDrawable> drawable = [surface nextDrawable];
@@ -764,6 +775,8 @@ void mt_present(unsigned frame) {
                 stats.drawableNs / 1e6, stats.submitNs / 1e6, stats.passes, stats.stateSkips,
                 stats.offsetChanges, stats.pairQueued, stats.pairWaitNs / 1e6, stats.warmQueued, stats.warmHits);
     }
+    if (scheduleMetal)
+        reportSchedule(frame, report);
     stats = (MTFrameStats){0};
     outputImage = nil;
     draws = clears = stateChanges = uploads = 0;

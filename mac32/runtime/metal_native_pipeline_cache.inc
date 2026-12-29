@@ -7,6 +7,8 @@ static NSMutableDictionary *savedRecipes;
 static dispatch_queue_t archiveQueue, warmQueue;
 static BOOL saveScheduled;
 static unsigned recipeCount;
+static unsigned cacheRetries;
+static BOOL binaryDirty;
 enum { MaxRecipes = 4096, MaxVariants = 32 };
 
 static NSString *programFingerprint(MTProgram *p) {
@@ -91,6 +93,9 @@ static void openPipelineCache(void) {
         }
     }
     writeArchive = [gpu newBinaryArchiveWithDescriptor:desc error:&issue];
+    if (scheduleMetal && !writeArchive && issue)
+        fprintf(stderr, "[metal-cache] writer=%s code=%ld error=%s\n",
+                issue.domain.UTF8String, (long)issue.code, issue.localizedDescription.UTF8String);
     priorRecipes = loadRecipes();
     savedRecipes = [priorRecipes mutableCopy];
     archiveQueue = dispatch_queue_create("mac32.pipelines.save", DISPATCH_QUEUE_SERIAL);
@@ -99,8 +104,84 @@ static void openPipelineCache(void) {
             readArchive != nil, writeArchive != nil, recipeCount);
 }
 
+static void savePipelines(void);
+
+static void scheduleSave(unsigned seconds) {
+    if (saveScheduled)
+        return;
+    saveScheduled = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, seconds * NSEC_PER_SEC), archiveQueue, ^{
+        @autoreleasepool {
+            savePipelines();
+        }
+    });
+}
+
+static void logCacheError(const char *operation, NSError *issue) {
+    fprintf(stderr, "[metal-cache] operation=%s domain=%s code=%ld error=%s\n",
+            operation, issue.domain.UTF8String ?: "unknown", (long)issue.code,
+            issue.localizedDescription.UTF8String ?: "unknown");
+}
+
+// Write next to the live archive. A failed serialize or rename leaves the
+// previous file in place, including the archive mapped by the read path.
+static BOOL replaceArchive(void) {
+    NSString *leaf = [NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"metallib"];
+    NSURL *tmp = [archiveURL.URLByDeletingLastPathComponent URLByAppendingPathComponent:leaf];
+    NSError *issue = nil;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![writeArchive serializeToURL:tmp error:&issue]) {
+        logCacheError("serialize", issue);
+    } else if (![fm attributesOfItemAtPath:tmp.path error:&issue].fileSize) {
+        logCacheError("archive-size", issue);
+    } else if (rename(tmp.fileSystemRepresentation, archiveURL.fileSystemRepresentation) != 0) {
+        int failure = errno;
+        fprintf(stderr, "[metal-cache] operation=rename errno=%d error=%s\n",
+                failure, strerror(failure));
+    } else {
+        return YES;
+    }
+    [fm removeItemAtURL:tmp error:NULL];
+    return NO;
+}
+
+static BOOL replaceLayouts(void) {
+    NSError *issue = nil;
+    NSData *bytes = [NSPropertyListSerialization dataWithPropertyList:savedRecipes
+                       format:NSPropertyListBinaryFormat_v1_0 options:0 error:&issue];
+    if (bytes) {
+        NSDictionary *disk = @{@"layouts":bytes, @"digest":digestForLayouts(bytes)};
+        NSData *plist = [NSPropertyListSerialization dataWithPropertyList:disk
+                           format:NSPropertyListBinaryFormat_v1_0 options:0 error:&issue];
+        if (plist && [plist writeToURL:recipesURL options:NSDataWritingAtomic error:&issue])
+            return YES;
+    }
+    logCacheError("layouts", issue);
+    return NO;
+}
+
+// All mutation, including retries, runs on archiveQueue. Never advertise
+// new layouts ahead of an archive that failed to reach disk.
+static void saveScheduledCache(void) {
+    if (binaryDirty && replaceArchive())
+        binaryDirty = NO;
+    BOOL saved = !binaryDirty && replaceLayouts();
+    fprintf(stderr, "[metal-cache] variants=%u saved=%d binary=%d retry=%u\n",
+            recipeCount, saved, writeArchive != nil && !binaryDirty, cacheRetries);
+    if (!saved && cacheRetries < 3) {
+        scheduleSave(1u << cacheRetries);
+        cacheRetries++;
+    } else {
+        cacheRetries = 0;
+    }
+}
+
 static void savePipelines(void) {
     saveScheduled = NO;
+    if (scheduleMetal) {
+        saveScheduledCache();
+        return;
+    }
     NSData *bytes = [NSPropertyListSerialization dataWithPropertyList:savedRecipes
                        format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL];
     BOOL saved = NO;
@@ -129,25 +210,25 @@ static void rememberPipeline(NSString *name, NSData *key, MTLRenderPipelineDescr
             BOOL exists = [known containsObject:key];
             if (exists && readArchive)
                 return;
+            if (!exists && (recipeCount >= MaxRecipes || known.count >= MaxVariants))
+                return;
+            if (writeArchive) {
+                NSError *issue = nil;
+                if (![writeArchive addRenderPipelineFunctionsWithDescriptor:copy error:&issue]) {
+                    if (scheduleMetal) {
+                        logCacheError("add", issue);
+                        return;
+                    }
+                    fprintf(stderr, "[metal-cache] archive failed: %s\n", issue.localizedDescription.UTF8String);
+                } else if (scheduleMetal) {
+                    binaryDirty = YES;
+                }
+            }
             if (!exists) {
-                if (recipeCount >= MaxRecipes || known.count >= MaxVariants)
-                    return;
                 savedRecipes[name] = [known arrayByAddingObject:key];
                 recipeCount++;
             }
-            if (writeArchive) {
-                NSError *issue = nil;
-                if (![writeArchive addRenderPipelineFunctionsWithDescriptor:copy error:&issue])
-                    fprintf(stderr, "[metal-cache] archive failed: %s\n", issue.localizedDescription.UTF8String);
-            }
-            if (!saveScheduled) {
-                saveScheduled = YES;
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), archiveQueue, ^{
-                    @autoreleasepool {
-                        savePipelines();
-                    }
-                });
-            }
+            scheduleSave(2);
         }
     });
 }
@@ -181,6 +262,7 @@ static void prepareWarmPipelines(MTProgram *p) {
     if (!keys.count)
         return;
     p->warm = [NSMutableDictionary dictionary];
+    NSString *cacheID = p->cacheID;
     MTStageBuild *vertex = p->builds[0];
     MTStageBuild *fragment = p->builds[1];
     for (NSData *key in keys) {
@@ -206,6 +288,10 @@ static void prepareWarmPipelines(MTProgram *p) {
                 NSError *issue = nil;
                 job->state = makePipeline(desc, &issue);
                 dispatch_group_leave(job->ready);
+                // A warm hit bypasses rememberPipeline on the render thread.
+                // Rebuild a missing archive even when layouts survived.
+                if (scheduleMetal && job->state && !readArchive && writeArchive)
+                    rememberPipeline(cacheID, key, desc);
             }
         });
     }

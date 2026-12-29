@@ -20,10 +20,13 @@ static void trackGPU(id<MTLCommandBuffer> work, BOOL finalPass) {
         frameClock->pending = dispatch_group_create();
     }
     MTFrameClock *clock = frameClock;
+    dispatch_group_t completed = scheduleMetal ? trackCompletion(finalPass) : nil;
     clock->submitted++;
     dispatch_group_enter(clock->pending);
     [work addCompletedHandler:^(id<MTLCommandBuffer> done) {
         checkCommands(done);
+        if (completed)
+            dispatch_group_leave(completed);
         double start = done.GPUStartTime;
         double end = done.GPUEndTime;
         if (start > 0 && end > start) {
@@ -46,6 +49,12 @@ static void publishGPU(unsigned frame, BOOL report) {
     frameClock = nil;
     if (!clock)
         return;
+    // Publish only after every scene and presentation submit has entered
+    // this group. No more work can be appended to it after this point.
+    if (scheduleMetal) {
+        inFlight[frameSlot] = clock->pending;
+        frameSlot = (frameSlot + 1) % FrameLimit;
+    }
     static dispatch_queue_t reports;
     if (!reports)
         reports = dispatch_queue_create("mac32.gpu.times", DISPATCH_QUEUE_SERIAL);

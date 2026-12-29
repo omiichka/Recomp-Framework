@@ -196,7 +196,8 @@ static NSRange visibleLevels(MTImage *im) {
 
 static void allocateImage(MTImage *im, GLenum target, GLenum format, unsigned w, unsigned h,
                           unsigned z, unsigned samples) {
-    endPass();
+    if (!scheduleMetal)
+        endPass();
     MTLPixelFormat pixel = pixelFormat(format);
     BOOL cube = target != GL_RENDERBUFFER && targetIndex(target) == 1;
     if (im->tex && im->tex.width == w && im->tex.height == h && im->format == format &&
@@ -204,6 +205,8 @@ static void allocateImage(MTImage *im, GLenum target, GLenum format, unsigned w,
         im->tex.arrayLength == (target == GL_TEXTURE_2D_ARRAY ? z : 1) &&
         (im->target == target || (cube && im->tex.textureType == MTLTextureTypeCube)))
         return;
+    if (scheduleMetal)
+        endPass();
     im->target = target;
     im->format = format;
     BOOL compressed = (format >= 0x83F0 && format <= 0x83F3) || (format >= 0x8C4C && format <= 0x8C4F) ||
@@ -653,21 +656,42 @@ ENTRY(BindFramebuffer) {
         targets[key] = [MTTarget new];
     MTTarget *t = targets[key];
     if (ARG(0) != GL_READ_FRAMEBUFFER && t != drawTarget) {
-        endPass();
+        // Hand off a large group at an existing pass boundary, at most
+        // once per frame. Never split the middle of a visibility query.
+        if (scheduleMetal && encodedQueries >= 32 && !queueStats.early && !activeVisibility) {
+            queueStats.early++;
+            submit(NO);
+        } else {
+            endPass();
+        }
         drawTarget = t;
     }
     if (ARG(0) != GL_DRAW_FRAMEBUFFER)
         readTarget = t;
 }
+static BOOL sameAttachment(MTAttachment a, MTAttachment b) {
+    return a.name == b.name && a.level == b.level && a.layer == b.layer;
+}
+
 static void attach(GLenum target, GLenum point, GLuint name, GLuint level, GLuint layer) {
-    endPass();
     MTTarget *t = target == GL_READ_FRAMEBUFFER ? readTarget : drawTarget;
     MTAttachment a = {name,level,layer};
-    if (point >= GL_COLOR_ATTACHMENT0 && point < GL_COLOR_ATTACHMENT0+8)
-        t->colors[point-GL_COLOR_ATTACHMENT0] = a;
-    if (point == GL_DEPTH_ATTACHMENT || point == GL_DEPTH_STENCIL_ATTACHMENT)
+    BOOL color = point >= GL_COLOR_ATTACHMENT0 && point < GL_COLOR_ATTACHMENT0 + 8;
+    BOOL depth = point == GL_DEPTH_ATTACHMENT || point == GL_DEPTH_STENCIL_ATTACHMENT;
+    BOOL stencil = point == GL_STENCIL_ATTACHMENT || point == GL_DEPTH_STENCIL_ATTACHMENT;
+    unsigned index = point - GL_COLOR_ATTACHMENT0;
+    BOOL changed = (color && !sameAttachment(t->colors[index], a)) ||
+                   (depth && !sameAttachment(t->depth, a)) ||
+                   (stencil && !sameAttachment(t->stencil, a));
+    if (!scheduleMetal || (t == drawTarget && changed))
+        endPass();
+    else if (encoder)
+        queueStats.keptPass++;
+    if (color)
+        t->colors[index] = a;
+    if (depth)
         t->depth = a;
-    if (point == GL_STENCIL_ATTACHMENT || point == GL_DEPTH_STENCIL_ATTACHMENT)
+    if (stencil)
         t->stencil = a;
 }
 ENTRY(FramebufferTexture2D) { attach(ARG(0),ARG(1),ARG(3),ARG(4),cubeSlice(ARG(2))); }
@@ -679,14 +703,22 @@ static int colorIndex(unsigned token) {
     return token >= GL_COLOR_ATTACHMENT0 && token < GL_COLOR_ATTACHMENT0+8 ? token-GL_COLOR_ATTACHMENT0 : 0;
 }
 ENTRY(ReadBuffer) { readTarget->read = colorIndex(ARG(0)); }
-ENTRY(DrawBuffer) {
+static void setDrawSlots(const int slots[8]) {
+    if (scheduleMetal && !memcmp(drawTarget->draw, slots, sizeof drawTarget->draw)) {
+        if (encoder)
+            queueStats.keptPass++;
+        return;
+    }
     endPass();
-    drawTarget->draw[0] = colorIndex(ARG(0));
-    for (int i = 1; i < 8; i++)
-        drawTarget->draw[i] = -1;
+    memcpy(drawTarget->draw, slots, sizeof drawTarget->draw);
+}
+ENTRY(DrawBuffer) {
+    int slots[8] = {colorIndex(ARG(0)), -1, -1, -1, -1, -1, -1, -1};
+    setDrawSlots(slots);
 }
 ENTRY(DrawBuffers) {
-    endPass();
-    for (int i = 0; i < 8; i++)
-        drawTarget->draw[i] = i < ARG(0) ? colorIndex(rd32(ARG(1)+4*i)) : -1;
+    int slots[8];
+    for (unsigned i = 0; i < 8; i++)
+        slots[i] = i < ARG(0) ? colorIndex(rd32(ARG(1)+4*i)) : -1;
+    setDrawSlots(slots);
 }
