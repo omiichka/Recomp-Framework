@@ -85,6 +85,12 @@ static unsigned cubeSlice(GLenum target) {
 
 static MTLPixelFormat pixelFormat(GLenum f) {
     switch (f) {
+    case GL_R8_SNORM: return MTLPixelFormatR8Snorm;
+    case GL_RG8_SNORM: return MTLPixelFormatRG8Snorm;
+    case GL_RGB8_SNORM: case GL_RGBA8_SNORM: return MTLPixelFormatRGBA8Snorm;
+    case GL_R16_SNORM: return MTLPixelFormatR16Snorm;
+    case GL_RG16_SNORM: return MTLPixelFormatRG16Snorm;
+    case GL_RGB16_SNORM: case GL_RGBA16_SNORM: return MTLPixelFormatRGBA16Snorm;
     case GL_ALPHA: case GL_ALPHA8: return MTLPixelFormatA8Unorm;
     case GL_LUMINANCE: case GL_LUMINANCE8: case GL_RED: case GL_R8: return MTLPixelFormatR8Unorm;
     case GL_RG: case GL_RG8: case GL_LUMINANCE_ALPHA: return MTLPixelFormatRG8Unorm;
@@ -158,6 +164,10 @@ static void allocateImage(MTImage *im, GLenum target, GLenum format, unsigned w,
 
 static unsigned unitBytes(MTLPixelFormat f) {
     switch (f) {
+    case MTLPixelFormatR8Snorm: return 1;
+    case MTLPixelFormatRG8Snorm: case MTLPixelFormatR16Snorm: return 2;
+    case MTLPixelFormatRGBA8Snorm: case MTLPixelFormatRG16Snorm: return 4;
+    case MTLPixelFormatRGBA16Snorm: return 8;
     case MTLPixelFormatR8Unorm: case MTLPixelFormatA8Unorm: case MTLPixelFormatStencil8: return 1;
     case MTLPixelFormatRG8Unorm: case MTLPixelFormatR16Float: case MTLPixelFormatR16Unorm: return 2;
     case MTLPixelFormatRGBA16Float: case MTLPixelFormatRGBA16Unorm: case MTLPixelFormatRG32Float:
@@ -167,6 +177,93 @@ static unsigned unitBytes(MTLPixelFormat f) {
     case MTLPixelFormatBC3_RGBA_sRGB: case MTLPixelFormatBC5_RGUnorm: case MTLPixelFormatBC5_RGSnorm:
     case MTLPixelFormatRGBA32Float: return 16;
     default: return 4;
+    }
+}
+
+// Preserve signed normalized components. Three-channel formats use RGBA
+// storage because Metal has no three-channel SNORM pixel format.
+static float signedUploadComponent(const uint8_t *src, GLenum kind) {
+    switch (kind) {
+    case GL_BYTE: return *(const int8_t *)src / 127.0f;
+    case GL_UNSIGNED_BYTE:
+    case GL_UNSIGNED_INT_8_8_8_8_REV: return *src / 255.0f;
+    case GL_SHORT: {
+        int16_t v;
+        memcpy(&v, src, sizeof v);
+        return v / 32767.0f;
+    }
+    case GL_UNSIGNED_SHORT: {
+        uint16_t v;
+        memcpy(&v, src, sizeof v);
+        return v / 65535.0f;
+    }
+    case GL_HALF_FLOAT: {
+        __fp16 v;
+        memcpy(&v, src, sizeof v);
+        return v;
+    }
+    case GL_FLOAT: {
+        float v;
+        memcpy(&v, src, sizeof v);
+        return v;
+    }
+    case GL_INT: {
+        int32_t v;
+        memcpy(&v, src, sizeof v);
+        return (float)(v / 2147483647.0);
+    }
+    case GL_UNSIGNED_INT: {
+        uint32_t v;
+        memcpy(&v, src, sizeof v);
+        return (float)(v / 4294967295.0);
+    }
+    default:
+        stopMetal([NSString stringWithFormat:@"SNORM upload type 0x%x", kind]);
+    }
+}
+
+static void uploadSignedRow(uint8_t *dst, const uint8_t *src, unsigned width, GLenum internal,
+                            GLenum format, GLenum kind, unsigned channels, unsigned sourceBytes) {
+    unsigned componentSize = internal >= GL_R16_SNORM ? 2 : 1;
+    unsigned count = 1 + (internal - GL_R8_SNORM) % 4;
+    unsigned stored = count == 3 ? 4 : count;
+    BOOL nativeLayout = (count == 1 && format == GL_RED) || (count == 2 && format == GL_RG) ||
+                        (count == 4 && format == GL_RGBA);
+    if (nativeLayout && ((componentSize == 1 && kind == GL_BYTE) ||
+                         (componentSize == 2 && kind == GL_SHORT))) {
+        memcpy(dst, src, (size_t)width * sourceBytes);
+        return;
+    }
+    if (kind == GL_UNSIGNED_INT_8_8_8_8_REV && channels != 4)
+        stopMetal(@"Packed SNORM input requires four components");
+    unsigned step = sourceBytes / channels;
+    for (unsigned x = 0; x < width; x++, src += sourceBytes) {
+        float rgba[4] = {0, 0, 0, 1};
+        for (unsigned i = 0; i < channels; i++) {
+            unsigned index = i;
+            if ((format == GL_BGR || format == GL_BGRA) && i < 3)
+                index = 2 - i;
+            else if (format == GL_ALPHA || (format == GL_LUMINANCE_ALPHA && i == 1))
+                index = 3;
+            else if (format == GL_GREEN)
+                index = 1;
+            else if (format == GL_BLUE)
+                index = 2;
+            rgba[index] = signedUploadComponent(src + step*i, kind);
+        }
+        if (format == GL_LUMINANCE || format == GL_LUMINANCE_ALPHA)
+            rgba[1] = rgba[2] = rgba[0];
+        if (count == 3)
+            rgba[3] = 1;
+        for (unsigned i = 0; i < stored; i++, dst += componentSize) {
+            float value = fminf(1.0f, fmaxf(-1.0f, rgba[i]));
+            if (componentSize == 1)
+                *(int8_t *)dst = (int8_t)lrintf(value * 127.0f);
+            else {
+                int16_t word = (int16_t)lrintf(value * 32767.0f);
+                memcpy(dst, &word, sizeof word);
+            }
+        }
     }
 }
 
@@ -208,6 +305,11 @@ static void upload(CPU *c, BOOL sub, BOOL compressed, BOOL volume) {
     unsigned sourceBytes = compressed ? 0 : kind == GL_UNSIGNED_BYTE || kind == GL_BYTE ? channels :
                            kind == GL_FLOAT ? channels*4 :
                            kind == GL_HALF_FLOAT || kind == GL_UNSIGNED_SHORT || kind == GL_SHORT ? channels*2 : 4;
+    BOOL signedStorage = im->format >= GL_R8_SNORM && im->format <= GL_RGBA16_SNORM;
+    if (signedStorage && compressed)
+        stopMetal(@"Compressed upload to an uncompressed SNORM texture");
+    if (signedStorage && (kind == GL_INT || kind == GL_UNSIGNED_INT))
+        sourceBytes = channels * 4;
     unsigned pitch = compressed ? line : ((unpackRow ?: w)*sourceBytes + unpackAlign-1) & ~(unpackAlign-1);
     unsigned skip = compressed ? 0 : unpackY*pitch + unpackX*sourceBytes;
     unsigned plane = (compressed ? rows : (unpackRows ?: rows))*pitch;
@@ -227,7 +329,9 @@ static void upload(CPU *c, BOOL sub, BOOL compressed, BOOL volume) {
         for (unsigned row = 0; row < rows; row++) {
             const uint8_t *in = src+k*plane+row*pitch;
             uint8_t *out = (uint8_t *)staging.contents+(k*rows+row)*aligned;
-            if (!compressed && bpp == 4 && (kind == GL_UNSIGNED_BYTE || kind == GL_UNSIGNED_INT_8_8_8_8_REV) &&
+            if (signedStorage) {
+                uploadSignedRow(out, in, w, im->format, format, kind, channels, sourceBytes);
+            } else if (!compressed && bpp == 4 && (kind == GL_UNSIGNED_BYTE || kind == GL_UNSIGNED_INT_8_8_8_8_REV) &&
                 (format == GL_RGBA || format == GL_RGB || format == GL_BGR)) {
                 for (unsigned j = 0; j < w; j++, in += sourceBytes, out += 4) {
                     out[0] = in[format == GL_BGR ? 0 : 2];

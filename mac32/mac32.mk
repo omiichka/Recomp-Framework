@@ -77,7 +77,9 @@ HOST_KEEP_NATIVE = mouse dialog
 include $(FW)/host/host.mk
 RT_OBJ += $(HOST_OBJ)
 GAME_OBJ = $(patsubst %.c,$(BUILD)/game/%.o,$(GAME_SRC))
-M32_HDR = $(wildcard $(M32)/runtime/*.h $(M32)/runtime/metal_*.inc)
+# Renderer-only edits should not rebuild all the translated game objects.
+M32_NATIVE_HEADERS := $(wildcard $(M32)/runtime/metal_native_*.inc $(M32)/runtime/metal_guest_tokens.h)
+M32_HDR = $(filter-out $(M32_NATIVE_HEADERS),$(wildcard $(M32)/runtime/*.h $(M32)/runtime/metal_*.inc))
 # the runtime's sources also include the host layer's headers (the generated code doesn't)
 M32_RT_HDR = $(M32_HDR) $(HOST_HDR)
 
@@ -96,7 +98,7 @@ $(BUILD)/m32/metal_compiler_bytes.h: $(M32)/runtime/metal_compiler.py
 	@mkdir -p $(@D)
 	cd "$(M32)/runtime" && xxd -i metal_compiler.py > "$(abspath $@).tmp"
 	mv "$@.tmp" "$@"
-$(BUILD)/m32/metal_native.o: $(M32)/runtime/metal_native.m $(BUILD)/m32/metal_compiler_bytes.h $(M32_RT_HDR)
+$(BUILD)/m32/metal_native.o: $(M32)/runtime/metal_native.m $(BUILD)/m32/metal_compiler_bytes.h $(M32_RT_HDR) $(M32_NATIVE_HEADERS)
 	$(CC) $(CFLAGS) -I$(BUILD)/m32 -fobjc-arc -c $< -o $@
 $(BUILD)/m32/metal_present.o $(BUILD)/m32/metal_export.o $(BUILD)/m32/metal_live.o: $(BUILD)/m32/%.o: $(M32)/runtime/%.m $(M32_RT_HDR)
 	@mkdir -p $(dir $@)
