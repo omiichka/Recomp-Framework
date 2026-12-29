@@ -669,9 +669,7 @@ ENTRY(BindFramebuffer) {
     if (ARG(0) != GL_DRAW_FRAMEBUFFER)
         readTarget = t;
 }
-static BOOL sameAttachment(MTAttachment a, MTAttachment b) {
-    return a.name == b.name && a.level == b.level && a.layer == b.layer;
-}
+static BOOL sameAttachment(MTAttachment a, MTAttachment b);
 
 static void attach(GLenum target, GLenum point, GLuint name, GLuint level, GLuint layer) {
     MTTarget *t = target == GL_READ_FRAMEBUFFER ? readTarget : drawTarget;
