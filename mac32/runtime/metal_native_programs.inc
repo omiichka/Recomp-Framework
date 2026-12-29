@@ -7,8 +7,33 @@ static const BOOL parallelShaders = YES;
 static const BOOL parallelShaders = NO;
 #endif
 
-// Reflection must be ready at link time. Metal functions only have to be
-// ready at the first pipeline creation, so the two stages can build together.
+// A program can be relinked while an old immutable translation is pending.
+@interface MTPairJob : NSObject {
+@public
+    dispatch_group_t ready;
+    NSDictionary *result;
+    uint64_t elapsed;
+    BOOL counted;
+}
+@end
+@implementation MTPairJob
+@end
+
+typedef struct {
+    unsigned location, guest;
+} MTInputSlot;
+typedef struct {
+    unsigned slot, index, length;
+    BOOL plain;
+} MTBlockSlot;
+typedef struct {
+    unsigned slot, target, location;
+} MTTextureSlot;
+typedef struct {
+    unsigned blockCount, textureCount;
+    MTBlockSlot blocks[15];
+    MTTextureSlot textures[16];
+} MTStageLayout;
 @interface MTStageBuild : NSObject {
 @public
     dispatch_group_t ready;
@@ -34,12 +59,23 @@ static const BOOL parallelShaders = NO;
     MTStageBuild *builds[2];
     unsigned bufferPoints[64];
     unsigned generation;
+    MTPairJob *pending;
+    MTInputSlot inputs[16];
+    unsigned inputCount;
+    MTStageLayout layout[2];
+    unsigned textureUnits[64];
+    NSMutableDictionary *warm;
+    NSString *cacheID;
+    NSData *recentKey;
+    id<MTLRenderPipelineState> recentPSO;
+    NSMutableDictionary *boundAttributes;
 }
 @end
 @implementation MTProgram
 - (instancetype)init {
     if ((self = [super init])) {
         attributes = [NSMutableDictionary dictionary];
+        boundAttributes = [NSMutableDictionary dictionary];
         outputs = [NSMutableDictionary dictionary];
         pipelines = [NSMutableDictionary dictionary];
         locations = [NSMutableDictionary dictionary];
@@ -51,12 +87,14 @@ static const BOOL parallelShaders = NO;
 @end
 static MTProgram *program;
 static unsigned programsLinked;
-static NSTask *compiler;
-static NSFileHandle *requests;
-static FILE *responses;
+enum { PairWorkers = 3, PairBacklog = 12 };
+static NSTask *compilers[PairWorkers];
+static NSFileHandle *writers[PairWorkers];
+static FILE *readers[PairWorkers];
 static NSMutableDictionary *functionsBySource;
 
-static NSDictionary *requestPair(NSDictionary *input) {
+static NSDictionary *requestPair(NSDictionary *input, unsigned lane) {
+    NSTask *compiler = compilers[lane];
     if (!compiler) {
         compiler = [NSTask new];
         compiler.executableURL = [NSURL fileURLWithPath:@"/usr/bin/python3"];
@@ -70,25 +108,26 @@ static NSDictionary *requestPair(NSDictionary *input) {
         NSError *error = nil;
         if (![compiler launchAndReturnError:&error])
             stopMetal(error.description);
-        requests = send.fileHandleForWriting;
-        responses = fdopen(dup(receive.fileHandleForReading.fileDescriptor), "r");
-        if (!responses)
+        compilers[lane] = compiler;
+        writers[lane] = send.fileHandleForWriting;
+        readers[lane] = fdopen(dup(receive.fileHandleForReading.fileDescriptor), "r");
+        if (!readers[lane])
             stopMetal(@"Shader worker pipe unavailable");
     }
     NSMutableData *message = [[NSJSONSerialization dataWithJSONObject:input options:0 error:nil] mutableCopy];
     [message appendBytes:"\n" length:1];
     NSError *issue = nil;
-    if (![requests writeData:message error:&issue])
+    if (![writers[lane] writeData:message error:&issue])
         stopMetal(issue.description);
     char *line = NULL;
     size_t size = 0;
-    ssize_t n = getline(&line, &size, responses);
+    ssize_t n = getline(&line, &size, readers[lane]);
     if (n <= 0)
         stopMetal(@"Shader worker stopped");
     NSData *response = [NSData dataWithBytesNoCopy:line length:n freeWhenDone:YES];
     NSDictionary *json = [NSJSONSerialization JSONObjectWithData:response options:0 error:&issue];
     if (!json || json[@"error"]) {
-        fprintf(stderr,"[metal-link] failed after %u linked programs\n",programsLinked);
+        fprintf(stderr,"[metal-link] failed in shader worker %u\n",lane);
         stopMetal(json[@"error"] ?: issue.description);
     }
     return json;
@@ -109,7 +148,7 @@ static NSDictionary *compilePair(NSDictionary *input) {
         return pair;
     }
     uint64_t start = host_uptime_ns();
-    pair = requestPair(input);
+    pair = requestPair(input, 0);
     stats.translationNs += host_uptime_ns() - start;
     if ([pair[@"cache_hit"] boolValue])
         stats.diskHits++;
@@ -193,6 +232,8 @@ static void reflectStage(MTProgram *p, unsigned stage, NSDictionary *info) {
     }
 }
 
+#include "metal_native_pairs.inc"
+
 ENTRY(CreateShader) {
     MTGuestShader *s = [MTGuestShader new];
     s->type = ARG(0);
@@ -262,25 +303,44 @@ ENTRY(AttachShader) {
     else
         stopMetal(@"Unsupported shader stage");
 }
-ENTRY(BindAttribLocation) { getProgram(ARG(0))->attributes[symbol(ARG(2))] = @(ARG(1)); }
+ENTRY(BindAttribLocation) {
+    MTProgram *p = getProgram(ARG(0));
+    p->boundAttributes[symbol(ARG(2))] = @(ARG(1));
+}
 ENTRY(BindFragDataLocation) { getProgram(ARG(0))->outputs[symbol(ARG(2))] = @(ARG(1)); }
 ENTRY(LinkProgram) {
     @autoreleasepool {
         MTProgram *p = getProgram(ARG(0));
         if (!p->vs || !p->fs)
             stopMetal(@"Expected a vertex and fragment pair");
-        NSDictionary *link = compilePair(@{@"vert":p->vs->source, @"frag":p->fs->source, @"outputs":p->outputs});
+        if (batchMode)
+            drainPairs();
+        NSDictionary *input = @{@"vert":p->vs->source, @"frag":p->fs->source, @"outputs":[p->outputs copy]};
+        if (p->pending)
+            [linking removeObjectIdenticalTo:p];
+        p->attributes = [p->boundAttributes mutableCopy];
+        p->recentPSO = nil;
+        p->recentKey = nil;
+        p->warm = nil;
+        p->cacheID = nil;
+        memset(p->textureUnits, 0, sizeof p->textureUnits);
         [p->pipelines removeAllObjects];
         [p->locations removeAllObjects];
         [p->values removeAllObjects];
         [p->blockIndices removeAllObjects];
         memset(p->bufferPoints,0,sizeof p->bufferPoints);
-        reflectStage(p,0,link[@"vert"]);
-        reflectStage(p,1,link[@"frag"]);
+        if (batchMode) {
+            p->pending = enqueuePair(input);
+            reserveHandles(p, input[@"vert"]);
+            reserveHandles(p, input[@"frag"]);
+            [linking addObject:p];
+        } else {
+            acceptPair(p, compilePair(input));
+        }
         p->generation++;
         programsLinked++;
         if (programsLinked == 1 || !(programsLinked % 100))
-            fprintf(stderr, "[metal-link] translated pairs=%u\n",programsLinked);
+            fprintf(stderr, "[metal-link] requested pairs=%u\n",programsLinked);
     }
 }
 ENTRY(ValidateProgram) {
@@ -292,6 +352,8 @@ ENTRY(DeleteProgram) { [programs removeObjectForKey:@(ARG(0))]; }
 ENTRY(GetProgramiv) {
     MTProgram *p = getProgram(ARG(0));
     unsigned result = 0;
+    if (p->pending && ARG(1) != GL_ATTACHED_SHADERS)
+        finishPair(p);
     switch (ARG(1)) {
     case GL_LINK_STATUS: case GL_VALIDATE_STATUS: result = p->generation != 0; break;
     case GL_ACTIVE_UNIFORMS: result = p->locations.count; break;
@@ -302,11 +364,19 @@ ENTRY(GetProgramiv) {
     OUT(2,result);
 }
 ENTRY(GetAttribLocation) {
-    NSNumber *n = getProgram(ARG(0))->attributes[symbol(ARG(1))];
+    MTProgram *p = getProgram(ARG(0));
+    NSString *lookup = symbol(ARG(1));
+    if (p->pending && !p->attributes[lookup])
+        finishPair(p);
+    NSNumber *n = p->attributes[lookup];
     RETURN(n ? n.intValue : -1);
 }
 ENTRY(GetUniformBlockIndex) {
-    NSNumber *n = getProgram(ARG(0))->blockIndices[symbol(ARG(1))];
+    MTProgram *p = getProgram(ARG(0));
+    NSString *lookup = symbol(ARG(1));
+    if (p->pending && !p->blockIndices[lookup])
+        finishPair(p);
+    NSNumber *n = p->blockIndices[lookup];
     RETURN(n ? n.intValue : -1);
 }
 ENTRY(UniformBlockBinding) {
@@ -317,14 +387,23 @@ ENTRY(GetUniformLocation) {
     NSString *name = symbol(ARG(1));
     if ([name hasSuffix:@"[0]"])
         name = [name substringToIndex:name.length-3];
-    NSNumber *n = getProgram(ARG(0))->locations[name];
+    MTProgram *p = getProgram(ARG(0));
+    NSString *lookup = name;
+    if (p->pending && !p->locations[lookup])
+        finishPair(p);
+    NSNumber *n = p->locations[lookup];
     RETURN(n ? n.intValue : -1);
 }
 ENTRY(Uniform1i) {
-    if (program && ARG(0) != UINT32_MAX)
+    if (program && ARG(0) != UINT32_MAX) {
+        if (ARG(0) < 64)
+            program->textureUnits[ARG(0)] = ARG(1);
         program->values[@(ARG(0))] = @(ARG(1));
+    }
 }
 static void uniformData(CPU *c, unsigned size, BOOL matrix) {
+    if (program && ARG(0) < 64 && ARG(1))
+        program->textureUnits[ARG(0)] = rd32(ARG(matrix ? 3 : 2));
     if (program && ARG(0) != UINT32_MAX && ARG(1))
         program->values[@(ARG(0))] = [NSData dataWithBytes:G2H(ARG(matrix ? 3 : 2)) length:4ul*size*ARG(1)];
 }
@@ -370,56 +449,4 @@ static id<MTLBuffer> plainBlock(NSDictionary *info, NSDictionary *block, NSUInte
     return buf;
 }
 
-static void bindStage(unsigned stage) {
-    NSDictionary *info = program->stages[stage];
-    for (NSDictionary *block in info[@"ubos"]) {
-        NSString *name = block[@"name"];
-        unsigned slot = [block[@"binding"] unsignedIntValue];
-        id<MTLBuffer> data;
-        NSUInteger offset = 0;
-        if ([name isEqual:@"RT32Plain"]) {
-            data = plainBlock(info, block, &offset);
-        } else {
-            unsigned index = [program->blockIndices[name] unsignedIntValue];
-            MTGuestBuffer *buffer = buffers[@(uniformPoints[program->bufferPoints[index]])];
-            NSUInteger length = [block[@"block_size"] unsignedIntegerValue];
-            if (!buffer || !buffer->length || buffer->length < length)
-                stopMetal([NSString stringWithFormat:@"Missing or short uniform buffer %@",name]);
-            if (buffer->streaming)
-                data = copyStream(G2H(buffer->address), length ?: buffer->length, 0, &offset);
-            else
-                data = buffer->snapshot;
-        }
-        if (!data)
-            stopMetal([NSString stringWithFormat:@"Missing uniform storage %@",name]);
-        if (stage)
-            [encoder setFragmentBuffer:data offset:offset atIndex:slot];
-        else
-            [encoder setVertexBuffer:data offset:offset atIndex:slot];
-    }
-    for (NSDictionary *binding in info[@"textures"]) {
-        unsigned slot = [binding[@"binding"] unsignedIntValue];
-        id value = program->values[program->locations[binding[@"name"]]];
-        unsigned unit = 0;
-        if ([value isKindOfClass:NSNumber.class])
-            unit = [value unsignedIntValue];
-        else if (value && [(NSData *)value length] >= 4)
-            memcpy(&unit,[(NSData *)value bytes],4);
-        NSString *type = binding[@"type"];
-        unsigned index = [type containsString:@"Cube"] ? 1 : [type containsString:@"3D"] ? 2 :
-                         [type containsString:@"Array"] ? 3 : [type containsString:@"2DMS"] ? 4 : 0;
-        if (unit >= 32)
-            stopMetal(@"Invalid guest texture unit");
-        MTImage *im = images[@(imageUnits[unit][index])];
-        if (!im || !im->tex)
-            stopMetal([NSString stringWithFormat:@"Missing texture %@ on unit %u",binding[@"name"],unit]);
-        MTImage *sampler = samplerUnits[unit] ? objectFor(samplers,samplerUnits[unit]) : im;
-        if (stage) {
-            [encoder setFragmentTexture:sampledImage(im) atIndex:slot];
-            [encoder setFragmentSamplerState:samplingState(sampler) atIndex:slot];
-        } else {
-            [encoder setVertexTexture:sampledImage(im) atIndex:slot];
-            [encoder setVertexSamplerState:samplingState(sampler) atIndex:slot];
-        }
-    }
-}
+#include "metal_native_bindings.inc"

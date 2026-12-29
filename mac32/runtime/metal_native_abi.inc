@@ -116,14 +116,18 @@ ENTRY(ClientWaitSync) {
     if (!timeout)
         RETURN(GL_TIMEOUT_EXPIRED);
     if (timeout == UINT64_MAX)
-        [f waitUntilCompleted];
+        waitForWork(f);
     else {
         dispatch_semaphore_t signal = dispatch_semaphore_create(0);
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
             [f waitUntilCompleted];
             dispatch_semaphore_signal(signal);
         });
-        if (dispatch_semaphore_wait(signal,dispatch_time(DISPATCH_TIME_NOW, MIN(timeout,(uint64_t)INT64_MAX))))
+        uint64_t before = host_uptime_ns();
+        long expired = dispatch_semaphore_wait(signal,dispatch_time(DISPATCH_TIME_NOW, MIN(timeout,(uint64_t)INT64_MAX)));
+        stats.syncNs += host_uptime_ns() - before;
+        stats.syncCount++;
+        if (expired)
             RETURN(GL_TIMEOUT_EXPIRED);
     }
     RETURN(GL_CONDITION_SATISFIED);
@@ -164,7 +168,7 @@ ENTRY(GetQueryObjectuivARB) {
     }
     if (work == commands)
         submit(NO);
-    [work waitUntilCompleted];
+    waitForWork(work);
     id<MTLBuffer> data = q[0];
     OUT(2,*(uint64_t *)data.contents);
 }
@@ -269,6 +273,10 @@ BOOL mt_start(CAMetalLayer *layer) {
     fastBuffers = rt32_game.gl_fast_buffers && !getenv("RT32_NO_MAPFIX");
     idlePages[0] = [NSMutableArray array];
     idlePages[1] = [NSMutableArray array];
+    if (batchMode) {
+        openPipelineCache();
+        fprintf(stderr, "[metal-batch] workers=%u encoder_cache=1 frame_timing=1\n", PairWorkers);
+    }
     buffers = [NSMutableDictionary dictionary];
     boundBuffers = [NSMutableDictionary dictionary];
     targets = [NSMutableDictionary dictionary];

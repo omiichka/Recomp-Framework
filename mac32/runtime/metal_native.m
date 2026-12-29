@@ -6,11 +6,14 @@
 #import "metal_present.h"
 #include "metal_guest_tokens.h"
 #include "host/time.h"
+#include "host/hash.h"
+#import <dispatch/dispatch.h>
 #include "rt.h"
 #include "tables.h"
 #include "game32.h"
 #undef C
 #include <math.h>
+#include <pthread.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,9 +48,16 @@ static unsigned draws, clears, uploads, stateChanges;
 // Texture uploads are accounted for separately from CPU buffer copies.
 static uint64_t uploadBytes;
 static BOOL fastBuffers;
+#ifdef RT32_METAL_BATCH
+static const BOOL batchMode = YES;
+#else
+static const BOOL batchMode = NO;
+#endif
 typedef struct {
     uint64_t fullBytes, otherBytes, streamBytes, mappedBytes;
     uint64_t translationNs, functionWaitNs, pipelineNs;
+    uint64_t syncNs, drawableNs, drawNs, pairWaitNs, submitNs;
+    unsigned syncCount, passes, stateSkips, offsetChanges, warmHits, warmQueued, pairQueued;
     unsigned fullCopies, slices, pageAllocations, pageReuses;
     unsigned pairHits, diskHits, translations, functionBuilds;
 } MTFrameStats;
@@ -94,18 +104,26 @@ static void checkCommands(id<MTLCommandBuffer> completed) {
         stopMetal(completed.error.description);
 }
 
+#include "metal_native_timing.inc"
+
 static id<MTLCommandBuffer> submit(BOOL wait) {
     endPass();
     id<MTLCommandBuffer> work = batch();
-    [work addCompletedHandler:^(id<MTLCommandBuffer> done) {
-        checkCommands(done);
-        host_gpu_ms = (float)((done.GPUEndTime - done.GPUStartTime) * 1000);
-    }];
+    if (batchMode) {
+        trackGPU(work, NO);
+    } else {
+        [work addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            checkCommands(done);
+            host_gpu_ms = (float)((done.GPUEndTime - done.GPUStartTime) * 1000);
+        }];
+    }
     retirePages(work);
+    uint64_t before = host_uptime_ns();
     [work commit];
+    stats.submitNs += host_uptime_ns() - before;
     commands = nil;
     if (wait)
-        [work waitUntilCompleted];
+        waitForWork(work);
     return work;
 }
 
@@ -203,15 +221,31 @@ static GLuint bufferName(GLenum target) {
     return [boundBuffers[@(target)] unsignedIntValue];
 }
 
+// Guest names are sparse. Cache only the working set, invalidate on delete.
+static MTGuestBuffer *recentBuffers[512];
+static unsigned recentNames[512];
+
+static MTGuestBuffer *guestBuffer(unsigned name) {
+    unsigned slot = name & 511;
+    if (batchMode && recentNames[slot] == name && recentBuffers[slot])
+        return recentBuffers[slot];
+    MTGuestBuffer *buffer = buffers[@(name)];
+    if (batchMode && buffer) {
+        recentNames[slot] = name;
+        recentBuffers[slot] = buffer;
+    }
+    return buffer;
+}
+
 static MTGuestBuffer *bound(GLenum target) {
-    MTGuestBuffer *b = buffers[@(bufferName(target))];
+    MTGuestBuffer *b = guestBuffer(bufferName(target));
     if (!b)
         stopMetal([NSString stringWithFormat:@"No buffer bound for target 0x%x", target]);
     return b;
 }
 
 static void bindBuffer(GLenum target, GLuint name) {
-    if (name && !buffers[@(name)])
+    if (name && !guestBuffer(name))
         buffers[@(name)] = [MTGuestBuffer new];
     if (target == GL_ELEMENT_ARRAY_BUFFER)
         vao->indices = name;
@@ -313,6 +347,8 @@ ENTRY(GenBuffers) { generate(c); }
 ENTRY(DeleteBuffers) {
     for (unsigned i = 0; i < ARG(0); i++) {
         GLuint name = rd32(ARG(1) + 4*i);
+        if (recentNames[name & 511] == name)
+            recentBuffers[name & 511] = nil;
         for (NSNumber *key in boundBuffers.allKeys)
             if ([boundBuffers[key] unsignedIntValue] == name)
                 [boundBuffers removeObjectForKey:key];

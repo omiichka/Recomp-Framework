@@ -18,6 +18,8 @@ typedef struct {
     MTAttribute attrs[16];
     unsigned samples;
 } MTPipelineKey;
+static MTLPixelFormat passColors[8], passDepth, passStencil;
+static unsigned passSamples;
 static MTDepth depthState;
 static MTBlend blend[8];
 static float blendColor[4], bias, slope;
@@ -28,6 +30,8 @@ static MTLViewport viewport = {0,0,1280,720,0,1};
 static MTLClearColor clearColor;
 static double clearDepth = 1;
 static GLuint clearStencil;
+
+#include "metal_native_encoder.inc"
 
 static id<MTLTexture> textureOf(MTAttachment a) {
     MTImage *im = images[@(a.name)];
@@ -91,9 +95,16 @@ static void startPass(unsigned colorBits, BOOL z, BOOL stencil) {
         stopMetal(@"Render pass has no attachment");
     passWidth = MAX(1ul,target.width >> extent.level);
     passHeight = MAX(1ul,target.height >> extent.level);
+    // Attachment formats cannot change while this encoder is open.
+    passDepth = d.depthAttachment.texture.pixelFormat;
+    passStencil = d.stencilAttachment.texture.pixelFormat;
+    passSamples = (unsigned)target.sampleCount;
+    for (unsigned i = 0; i < 8; i++)
+        passColors[i] = d.colorAttachments[i].texture.pixelFormat;
     encoder = [batch() renderCommandEncoderWithDescriptor:d];
     if (!encoder)
         stopMetal(@"Failed to start render pass");
+    resetEncoderState();
     if (visibility)
         [encoder setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:0];
 }
@@ -357,45 +368,13 @@ static MTLVertexFormat vertexFormat(MTAttribute a) {
     default: stopMetal([NSString stringWithFormat:@"Vertex type 0x%x",a.type]);
     }
 }
-static id<MTLRenderPipelineState> currentPipeline(void) {
-    MTPipelineKey key = {0};
-    key.depth = textureOf(drawTarget->depth).pixelFormat;
-    key.stencil = textureOf(drawTarget->stencil).pixelFormat;
-    key.samples = textureOf(drawTarget->depth).sampleCount;
-    for (int i = 0; i < 8; i++) {
-        id<MTLTexture> tex = textureOf(colorAt(drawTarget,drawTarget->draw[i]));
-        if (tex) {
-            key.colors[i] = tex.pixelFormat;
-            key.blend[i] = blend[i];
-            key.samples = tex.sampleCount;
-        }
-    }
-    // Buffer identifiers and full stream offsets are dynamic, not PSO state.
-    for (NSDictionary *input in program->stages[0][@"inputs"]) {
-        unsigned loc = [input[@"location"] unsignedIntValue];
-        if (loc >= 16)
-            stopMetal(@"Vertex layout exceeds 16 inputs");
-        unsigned guest = [program->attributes[input[@"name"]] unsignedIntValue];
-        MTAttribute a = *attribute(guest);
-        if (!a.enabled) {
-            a.count = 4;
-            a.type = GL_FLOAT;
-            a.stride = 16;
-            a.offset = 0;
-        }
-        if (!a.stride)
-            a.stride = elementBytes(a);
-        a.buffer = 0;
-        a.offset %= 4;
-        key.attrs[loc] = a;
-    }
-    NSData *lookup = [NSData dataWithBytes:&key length:sizeof key];
-    id<MTLRenderPipelineState> cached = program->pipelines[lookup];
-    if (cached)
-        return cached;
+// Everything used by the background compiler is captured by value.
+// No access to live render state is permitted in this function.
+static MTLRenderPipelineDescriptor *pipelineDescriptor(MTPipelineKey key, id<MTLFunction> vertex,
+                                                       id<MTLFunction> fragment) {
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-    d.vertexFunction = stageFunction(program->builds[0]);
-    d.fragmentFunction = stageFunction(program->builds[1]);
+    d.vertexFunction = vertex;
+    d.fragmentFunction = fragment;
     d.depthAttachmentPixelFormat = key.depth;
     d.stencilAttachmentPixelFormat = key.stencil;
     d.rasterSampleCount = MAX(1u,key.samples);
@@ -428,14 +407,61 @@ static id<MTLRenderPipelineState> currentPipeline(void) {
         v.layouts[15+i].stepRate = a.enabled ? MAX(1u,a.divisor) : 0;
     }
     d.vertexDescriptor = v;
-    NSError *issue = nil;
-    uint64_t start = host_uptime_ns();
-    cached = [gpu newRenderPipelineStateWithDescriptor:d error:&issue];
-    stats.pipelineNs += host_uptime_ns() - start;
-    if (!cached)
-        stopMetal(issue.description);
-    program->pipelines[lookup] = cached;
-    stateChanges++;
+    return d;
+}
+
+#include "metal_native_pipeline_cache.inc"
+
+static id<MTLRenderPipelineState> currentPipeline(void) {
+    MTPipelineKey key = {0};
+    key.depth = passDepth;
+    key.stencil = passStencil;
+    key.samples = passSamples;
+    for (unsigned i = 0; i < 8; i++) {
+        key.colors[i] = passColors[i];
+        if (passColors[i])
+            key.blend[i] = blend[i];
+    }
+    // Buffer identifiers and full stream offsets are dynamic, not PSO state.
+    for (unsigned i = 0; i < program->inputCount; i++) {
+        MTInputSlot input = program->inputs[i];
+        unsigned loc = input.location;
+        MTAttribute a = *attribute(input.guest);
+        if (!a.enabled) {
+            a.count = 4;
+            a.type = GL_FLOAT;
+            a.stride = 16;
+            a.offset = 0;
+        }
+        if (!a.stride)
+            a.stride = elementBytes(a);
+        a.buffer = 0;
+        a.offset %= 4;
+        key.attrs[loc] = a;
+    }
+    if (batchMode && program->recentPSO && !memcmp(program->recentKey.bytes, &key, sizeof key))
+        return program->recentPSO;
+    NSData *lookup = [NSData dataWithBytes:&key length:sizeof key];
+    id<MTLRenderPipelineState> cached = program->pipelines[lookup];
+    if (!cached) {
+        cached = takeWarmPipeline(program, lookup);
+        if (!cached) {
+            id<MTLFunction> vertex = stageFunction(program->builds[0]);
+            id<MTLFunction> fragment = stageFunction(program->builds[1]);
+            MTLRenderPipelineDescriptor *desc = pipelineDescriptor(key, vertex, fragment);
+            NSError *issue = nil;
+            uint64_t start = host_uptime_ns();
+            cached = makePipeline(desc, &issue);
+            stats.pipelineNs += host_uptime_ns() - start;
+            if (!cached)
+                stopMetal(issue.description ?: @"Scene pipeline creation failed");
+            rememberPipeline(program->cacheID, lookup, desc);
+            stateChanges++;
+        }
+        program->pipelines[lookup] = cached;
+    }
+    program->recentKey = lookup;
+    program->recentPSO = cached;
     return cached;
 }
 
@@ -452,12 +478,14 @@ static MTLPrimitiveType primitive(GLenum mode) {
 
 #include "metal_native_ranges.inc"
 
-static void draw(GLenum mode,unsigned first,unsigned count,GLenum type,unsigned offset,int base,unsigned instances) {
+static void encodeDraw(GLenum mode,unsigned first,unsigned count,GLenum type,unsigned offset,int base,unsigned instances) {
     if (!instances || !count || !viewport.width || !viewport.height || (cullTest && face == GL_FRONT_AND_BACK))
         return;
     if (!program || !program->generation)
         stopMetal(@"Draw without a linked vertex/fragment program");
     @autoreleasepool {
+        if (program->pending)
+            finishPair(program);
         // A persistent snapshot may need a blit. Finish all such uploads
         // before opening the render encoder.
         id<MTLBuffer> indexData = nil;
@@ -467,7 +495,7 @@ static void draw(GLenum mode,unsigned first,unsigned count,GLenum type,unsigned 
         if (type) {
             if (type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_INT)
                 stopMetal(@"Unsupported index type");
-            MTGuestBuffer *ib = buffers[@(vao->indices)];
+            MTGuestBuffer *ib = guestBuffer(vao->indices);
             if (!ib || count > UINT32_MAX/indexStride)
                 stopMetal(@"Invalid index buffer");
             checkRange(ib, offset, count*indexStride);
@@ -482,19 +510,15 @@ static void draw(GLenum mode,unsigned first,unsigned count,GLenum type,unsigned 
         unsigned sliceCount = 0;
         unsigned sliceForInput[16] = {0};
         id<MTLBuffer> vertexData[17] = {nil};
-        NSArray *inputs = program->stages[0][@"inputs"];
-        if (inputs.count > 16)
-            stopMetal(@"Vertex layout exceeds 16 inputs");
-        for (NSDictionary *input in inputs) {
-            unsigned loc = [input[@"location"] unsignedIntValue];
-            if (loc >= 16)
-                stopMetal(@"Invalid vertex input location");
-            MTAttribute a = *attribute([program->attributes[input[@"name"]] unsignedIntValue]);
+        for (unsigned i = 0; i < program->inputCount; i++) {
+            MTInputSlot input = program->inputs[i];
+            unsigned loc = input.location;
+            MTAttribute a = *attribute(input.guest);
             if (!a.enabled)
                 continue;
-            MTGuestBuffer *buffer = buffers[@(a.buffer)];
+            MTGuestBuffer *buffer = guestBuffer(a.buffer);
             if (!buffer || a.offset >= buffer->length)
-                stopMetal([NSString stringWithFormat:@"Missing vertex buffer for %@",input[@"name"]]);
+                stopMetal([NSString stringWithFormat:@"Missing vertex buffer at input %u",loc]);
             if (buffer->streaming) {
                 if (!bounds.ready && !a.divisor)
                     bounds = vertexBounds(mode, first, count, indexStride, indices, base);
@@ -505,19 +529,11 @@ static void draw(GLenum mode,unsigned first,unsigned count,GLenum type,unsigned 
         }
         for (unsigned i = 1; i <= sliceCount; i++) {
             MTVertexSlice *slice = &slices[i];
-            MTGuestBuffer *buffer = buffers[@(slice->name)];
+            MTGuestBuffer *buffer = guestBuffer(slice->name);
             vertexData[i] = copyStream(G2H(buffer->address + slice->start), slice->end - slice->start,
                                        slice->start - slice->binding, &slice->offset);
         }
-        for (int stage = 0; stage < 2; stage++)
-            for (NSDictionary *block in program->stages[stage][@"ubos"]) {
-                NSNumber *index = program->blockIndices[block[@"name"]];
-                if (!index)
-                    continue;
-                MTGuestBuffer *uniform = buffers[@(uniformPoints[program->bufferPoints[index.unsignedIntValue]])];
-                if (uniform && !uniform->streaming)
-                    freeze(uniform);
-            }
+        prepareBlocks();
         startPass(0,NO,NO);
         int x = scissorTest ? MAX(scissor[0],0) : 0;
         int y = scissorTest ? MAX(scissor[1],0) : 0;
@@ -525,22 +541,13 @@ static void draw(GLenum mode,unsigned first,unsigned count,GLenum type,unsigned 
         int b = scissorTest ? MIN((int)passHeight,scissor[1]+scissor[3]) : (int)passHeight;
         if (r <= x || b <= y)
             return;
-        [encoder setRenderPipelineState:currentPipeline()];
-        [encoder setViewport:viewport];
-        [encoder setScissorRect:(MTLScissorRect){x,y,r-x,b-y}];
-        [encoder setCullMode:!cullTest ? MTLCullModeNone : face == GL_BACK ? MTLCullModeBack : MTLCullModeFront];
-        [encoder setFrontFacingWinding:winding == GL_CCW ? MTLWindingClockwise : MTLWindingCounterClockwise];
-        [encoder setTriangleFillMode:fill == GL_LINE ? MTLTriangleFillModeLines : MTLTriangleFillModeFill];
-        [encoder setDepthStencilState:currentDepth()];
-        [encoder setDepthBias:offsetFill ? bias : 0 slopeScale:offsetFill ? slope : 0 clamp:0];
-        [encoder setStencilFrontReferenceValue:depthState.front.ref backReferenceValue:depthState.back.ref];
-        [encoder setBlendColorRed:blendColor[0] green:blendColor[1] blue:blendColor[2] alpha:blendColor[3]];
-        for (NSDictionary *input in program->stages[0][@"inputs"]) {
-            unsigned loc = [input[@"location"] unsignedIntValue];
-            MTAttribute a = *attribute([program->attributes[input[@"name"]] unsignedIntValue]);
+        encodeState((MTLScissorRect){x, y, r-x, b-y});
+        for (unsigned i = 0; i < program->inputCount; i++) {
+            MTInputSlot input = program->inputs[i];
+            unsigned loc = input.location;
+            MTAttribute a = *attribute(input.guest);
             if (!a.enabled) {
-                const float neutral[4] = {0,0,0,1};
-                [encoder setVertexBytes:neutral length:16 atIndex:15+loc];
+                encodeNeutral(15+loc);
                 continue;
             }
             unsigned slot = sliceForInput[loc];
@@ -550,10 +557,10 @@ static void draw(GLenum mode,unsigned first,unsigned count,GLenum type,unsigned 
                 data = vertexData[slot];
                 binding = slices[slot].offset + binding - slices[slot].start;
             } else {
-                MTGuestBuffer *buffer = buffers[@(a.buffer)];
+                MTGuestBuffer *buffer = guestBuffer(a.buffer);
                 data = buffer->snapshot;
             }
-            [encoder setVertexBuffer:data offset:binding atIndex:15+loc];
+            encodeBuffer(0, 15+loc, data, binding);
         }
         bindStage(0);
         bindStage(1);
@@ -566,6 +573,14 @@ static void draw(GLenum mode,unsigned first,unsigned count,GLenum type,unsigned 
         draws++;
     }
 }
+static void draw(GLenum mode, unsigned first, unsigned count, GLenum type, unsigned offset,
+                 int base, unsigned instances) {
+    uint64_t before = batchMode ? host_uptime_ns() : 0;
+    encodeDraw(mode, first, count, type, offset, base, instances);
+    if (batchMode)
+        stats.drawNs += host_uptime_ns() - before;
+}
+
 ENTRY(DrawArrays) { draw(ARG(0),ARG(1),ARG(2),0,0,0,1); }
 ENTRY(DrawArraysInstancedARB) { draw(ARG(0),ARG(1),ARG(2),0,0,0,ARG(3)); }
 ENTRY(DrawElementsBaseVertex) { draw(ARG(0),0,ARG(1),ARG(2),ARG(3),(int)ARG(4),1); }
@@ -654,6 +669,10 @@ void mt_resize(int width, int height) {
 void mt_present(unsigned frame) {
     static uint64_t previous, total, worst;
     static unsigned samples;
+    static uint64_t previousCPU;
+    static uint64_t previousThread;
+    if (batchMode)
+        drainPairs();
     endPass();
     id<MTLTexture> source = outputImage ?: textureOf(windowTarget->colors[0]);
 #ifdef RT32_METAL_TEXTURE_LEVELS
@@ -670,7 +689,9 @@ void mt_present(unsigned frame) {
     }
 #endif
     submit(NO);
+    uint64_t drawableStart = host_uptime_ns();
     id<CAMetalDrawable> drawable = [surface nextDrawable];
+    stats.drawableNs = host_uptime_ns() - drawableStart;
     BOOL shown = NO;
     if (drawable && source) {
         double scale = MIN((double)drawable.texture.width/source.width,(double)drawable.texture.height/source.height);
@@ -682,9 +703,14 @@ void mt_present(unsigned frame) {
                                       linear:linearFilter || scale != 1];
         if (!final)
             stopMetal(@"Metal presentation failed");
-        [final addCompletedHandler:^(id<MTLCommandBuffer> done) { checkCommands(done); }];
+        if (batchMode)
+            trackGPU(final, YES);
+        else
+            [final addCompletedHandler:^(id<MTLCommandBuffer> done) { checkCommands(done); }];
+        uint64_t before = host_uptime_ns();
         [final presentDrawable:drawable];
         [final commit];
+        stats.submitNs += host_uptime_ns() - before;
         shown = YES;
     }
     uint64_t now = host_uptime_ns();
@@ -699,21 +725,44 @@ void mt_present(unsigned frame) {
             total = worst = samples = 0;
         }
     }
-    if (logFrames || frame == 1 || us > 50000) {
+    BOOL report = logFrames || frame == 1 || us > 50000;
+    unsigned gpuFrame = 0;
+    double threadMs = -1;
+    if (batchMode) {
+        uint64_t thread = 0;
+        pthread_threadid_np(NULL, &thread);
+        uint64_t cpuNow = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+        if (previousCPU && thread && thread == previousThread && cpuNow >= previousCPU)
+            threadMs = (cpuNow - previousCPU) / 1e6;
+        previousThread = thread;
+        previousCPU = cpuNow;
+        publishGPU(frame, report);
+        @synchronized ([MTFrameClock class]) {
+            gpuFrame = latestGPUFrame;
+            host_gpu_ms = (float)latestGPUTime;
+        }
+    }
+    if (report) {
         uint64_t bufferBytes = stats.fullBytes + stats.otherBytes + stats.streamBytes;
         fprintf(stderr,"[metal-frame] frame=%u interval_us=%llu backend=native draws=%u clears=%u "
                 "new_pipelines=%u uploads=%u bytes=%llu presented=%d fx=%d gpu_ms=%.2f "
                 "buffer_bytes=%llu texture_bytes=%llu mapped_bytes=%llu full_copies=%u full_bytes=%llu "
                 "stream_bytes=%llu slices=%u pages_new=%u pages_reused=%u "
                 "pair_hits=%u disk_hits=%u translated=%u functions_new=%u "
-                "translate_ms=%.2f function_wait_ms=%.2f pipeline_ms=%.2f\n",
+                "translate_ms=%.2f function_wait_ms=%.2f pipeline_ms=%.2f "
+                "gpu_frame=%u cpu_ms=%.3f draw_wall_ms=%.3f sync_ms=%.3f waits=%u "
+                "drawable_ms=%.3f commit_ms=%.3f passes=%u skipped_sets=%u offset_sets=%u "
+                "queued_pairs=%u pair_wait_ms=%.3f warm_queued=%u warm_hits=%u\n",
                 frame, (unsigned long long)us, draws, clears, stateChanges, uploads,
                 (unsigned long long)(bufferBytes + uploadBytes), shown, shown && presenter.usedMetalFX,
                 (double)host_gpu_ms, (unsigned long long)bufferBytes, (unsigned long long)uploadBytes,
                 (unsigned long long)stats.mappedBytes, stats.fullCopies, (unsigned long long)stats.fullBytes,
                 (unsigned long long)stats.streamBytes, stats.slices, stats.pageAllocations, stats.pageReuses,
                 stats.pairHits, stats.diskHits, stats.translations, stats.functionBuilds,
-                stats.translationNs / 1e6, stats.functionWaitNs / 1e6, stats.pipelineNs / 1e6);
+                stats.translationNs / 1e6, stats.functionWaitNs / 1e6, stats.pipelineNs / 1e6,
+                gpuFrame, threadMs, stats.drawNs / 1e6, stats.syncNs / 1e6, stats.syncCount,
+                stats.drawableNs / 1e6, stats.submitNs / 1e6, stats.passes, stats.stateSkips,
+                stats.offsetChanges, stats.pairQueued, stats.pairWaitNs / 1e6, stats.warmQueued, stats.warmHits);
     }
     stats = (MTFrameStats){0};
     outputImage = nil;

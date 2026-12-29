@@ -78,6 +78,35 @@ static MTImage *objectFor(NSMutableDictionary *pool, GLuint name) {
         pool[key] = [MTImage new];
     return pool[key];
 }
+// A texture object may be deleted and recreated with the same name.
+// Invalidate all cached slots on deletion, before dropping its owner.
+static MTImage *unitImages[32][6], *unitSamplers[32];
+static unsigned unitImageNames[32][6], unitSamplerNames[32];
+
+static MTImage *textureForUnit(unsigned unit, unsigned target) {
+    unsigned name = imageUnits[unit][target];
+    if (!batchMode)
+        return images[@(name)];
+    if (unitImageNames[unit][target] != name || !unitImages[unit][target]) {
+        unitImageNames[unit][target] = name;
+        unitImages[unit][target] = images[@(name)];
+    }
+    return unitImages[unit][target];
+}
+
+static MTImage *samplerForUnit(unsigned unit, MTImage *fallback) {
+    unsigned name = samplerUnits[unit];
+    if (!name)
+        return fallback;
+    if (!batchMode)
+        return objectFor(samplers, name);
+    if (unitSamplerNames[unit] != name || !unitSamplers[unit]) {
+        unitSamplerNames[unit] = name;
+        unitSamplers[unit] = objectFor(samplers, name);
+    }
+    return unitSamplers[unit];
+}
+
 static MTImage *imageFor(GLenum target) {
     GLuint name = target == GL_RENDERBUFFER ? renderbuffer : imageUnits[currentUnit][targetIndex(target)];
     return objectFor(images, name);
@@ -425,9 +454,23 @@ ENTRY(GenTextures) { generate(c); }
 ENTRY(GenSamplers) { generate(c); }
 ENTRY(GenRenderbuffers) { generate(c); }
 ENTRY(GenFramebuffers) { generate(c); }
-ENTRY(DeleteTextures) { endPass(); discard(c, images); }
+ENTRY(DeleteTextures) {
+    endPass();
+    if (batchMode) {
+        for (unsigned unit = 0; unit < 32; unit++)
+            for (unsigned target = 0; target < 6; target++)
+                unitImages[unit][target] = nil;
+    }
+    discard(c, images);
+}
 ENTRY(DeleteRenderbuffers) { endPass(); discard(c, images); }
-ENTRY(DeleteSamplers) { discard(c, samplers); }
+ENTRY(DeleteSamplers) {
+    if (batchMode) {
+        for (unsigned unit = 0; unit < 32; unit++)
+            unitSamplers[unit] = nil;
+    }
+    discard(c, samplers);
+}
 ENTRY(DeleteFramebuffers) { endPass(); discard(c, targets); }
 ENTRY(ActiveTexture) {
     if (ARG(0)-GL_TEXTURE0 >= 32)
