@@ -131,6 +131,25 @@ static void prepareBlocks(void) {
     }
 }
 
+// Both shader stages often bind the same immutable prefix of a streaming
+// block. Offsets and pages are valid only within the current command buffer.
+static id<MTLBuffer> uniformSlice(MTGuestBuffer *buffer, NSUInteger size, NSUInteger *offset) {
+    if (!reduceTraffic || buffer->mapped || size > LargePage)
+        return copyStream(G2H(buffer->address), size, 0, offset);
+    if (buffer->uniformBatch == streamBatch && buffer->uniformSize >= size) {
+        *offset = buffer->uniformOffset;
+        traffic.uniformReuses++;
+        traffic.uniformBytes += size;
+        return buffer->uniformPage;
+    }
+    id<MTLBuffer> page = copyStream(G2H(buffer->address), size, 0, offset);
+    buffer->uniformSize = size;
+    buffer->uniformOffset = *offset;
+    buffer->uniformPage = page;
+    buffer->uniformBatch = streamBatch;
+    return page;
+}
+
 static void bindStage(unsigned stage) {
     MTStageLayout *layout = &program->layout[stage];
     for (unsigned i = 0; i < layout->blockCount; i++) {
@@ -145,7 +164,7 @@ static void bindStage(unsigned stage) {
             if (!buffer || !buffer->length || buffer->length < block.length)
                 stopMetal(@"Missing or short uniform buffer");
             if (buffer->streaming)
-                data = copyStream(G2H(buffer->address), block.length ?: buffer->length, 0, &offset);
+                data = uniformSlice(buffer, block.length ?: buffer->length, &offset);
             else
                 data = buffer->snapshot;
         }

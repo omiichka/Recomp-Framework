@@ -56,6 +56,8 @@ static void attachPass(MTLRenderPassAttachmentDescriptor *d, MTAttachment a, BOO
 #ifdef RT32_METAL_TEXTURE_LEVELS
     markLevelWritten(images[@(a.name)], a.level);
 #endif
+    if (reduceTraffic && (!asyncMetal || clear))
+        changedImage(images[@(a.name)]);
     d.texture = textureOf(a);
     d.level = a.level;
     if (d.texture.textureType == MTLTextureType3D)
@@ -70,28 +72,84 @@ static GLuint currentQuery;
 #include "metal_native_visibility.inc"
 
 static unsigned passWidth, passHeight;
-static void startPass(unsigned colorBits, BOOL z, BOOL stencil) {
+static unsigned pendingColors;
+static MTLClearColor pendingColor[8];
+static BOOL pendingDepth, pendingStencil;
+static double pendingDepthValue;
+static unsigned pendingStencilValue;
+// Opening an attachment for a depth-only draw does not change its color.
+// Invalidate copy equivalence once per attachment on the first enabled write.
+static unsigned pendingWrites;
+static GLuint passNames[8];
+
+static void noteColorWrites(void) {
+    unsigned slots = pendingWrites;
+    while (slots) {
+        unsigned index = (unsigned)__builtin_ctz(slots);
+        slots &= slots - 1;
+        if (blend[index].mask) {
+            changedImage(images[@(passNames[index])]);
+            pendingWrites &= ~(1u << index);
+        }
+    }
+}
+
+static void startPass(unsigned colorBits, BOOL z, BOOL stencil, BOOL onlyClear) {
     if (encoder)
         return;
+    BOOL deferred = clearPending;
+    if (deferred) {
+        colorBits = pendingColors;
+        z = pendingDepth;
+        stencil = pendingStencil;
+        clearPending = NO;
+        pendingColors = 0;
+        pendingDepth = NO;
+        pendingStencil = NO;
+    }
     MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
-    d.visibilityResultBuffer = scheduleMetal ? beginVisibilityPage() : visibility;
-    MTAttachment extent = drawTarget->depth;
+    if (!onlyClear)
+        d.visibilityResultBuffer = scheduleMetal ? beginVisibilityPage() : visibility;
+    pendingWrites = 0;
+    MTAttachment extent = {0};
+    BOOL packed = drawTarget->depth.name && sameAttachment(drawTarget->depth, drawTarget->stencil);
+    BOOL useDepth = drawTarget->depth.name && (!onlyClear || z || (packed && stencil));
+    BOOL useStencil = drawTarget->stencil.name && (!onlyClear || stencil || (packed && z));
+    if (useDepth)
+        extent = drawTarget->depth;
+    else if (useStencil)
+        extent = drawTarget->stencil;
+    if (drawTarget->depth.name && !useDepth)
+        traffic.omittedAttachments++;
+    if (drawTarget->stencil.name && !useStencil)
+        traffic.omittedAttachments++;
     for (unsigned i = 0; i < 8; i++) {
         MTAttachment a = colorAt(drawTarget,drawTarget->draw[i]);
         if (!a.name)
             continue;
+        BOOL clearing = (colorBits & (1u << i)) != 0;
+        if (onlyClear && !clearing) {
+            traffic.omittedAttachments++;
+            continue;
+        }
+        if (asyncMetal && !clearing) {
+            pendingWrites |= 1u << i;
+            passNames[i] = a.name;
+        }
         extent = a;
-        attachPass(d.colorAttachments[i],a,(colorBits & (1u<<i)) != 0);
-        d.colorAttachments[i].clearColor = clearColor;
+        attachPass(d.colorAttachments[i], a, clearing);
+        d.colorAttachments[i].clearColor = deferred ? pendingColor[i] : clearColor;
     }
-    if (drawTarget->depth.name) {
+    if (useDepth) {
         attachPass(d.depthAttachment,drawTarget->depth,z);
-        d.depthAttachment.clearDepth = clearDepth;
+        d.depthAttachment.clearDepth = deferred ? pendingDepthValue : clearDepth;
     }
-    if (drawTarget->stencil.name) {
+    if (useStencil) {
         attachPass(d.stencilAttachment,drawTarget->stencil,stencil);
-        d.stencilAttachment.clearStencil = clearStencil;
+        d.stencilAttachment.clearStencil = deferred ? pendingStencilValue : clearStencil;
     }
+    if (onlyClear && !extent.name)
+        return;
     id<MTLTexture> target = textureOf(extent);
     if (!target)
         stopMetal(@"Render pass has no attachment");
@@ -107,15 +165,44 @@ static void startPass(unsigned colorBits, BOOL z, BOOL stencil) {
     if (!encoder)
         stopMetal(@"Failed to start render pass");
     resetEncoderState();
-    if (scheduleMetal && activeVisibility)
+    if (!onlyClear && scheduleMetal && activeVisibility)
         encodeVisibility();
     else if (visibility)
         [encoder setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:0];
 }
+// endPass is the barrier for framebuffer mutations, transfers and submits.
+// Even a clear with no subsequent draw must reach the original attachment.
+static void flushPendingClear(void) {
+    startPass(0, NO, NO, asyncMetal);
+}
+
 static void clearAttachments(unsigned colors, BOOL depth, BOOL stencil) {
-    endPass();
-    startPass(colors,depth,stencil);
     clears++;
+    if (!reduceTraffic) {
+        endPass();
+        startPass(colors, depth, stencil, NO);
+        return;
+    }
+    if (encoder)
+        endPass();
+    if (clearPending)
+        traffic.mergedClears++;
+    else
+        batch(); // A pending clear must not be skipped as an empty submit.
+    clearPending = YES;
+    for (unsigned i = 0; i < 8; i++) {
+        if (colors & (1u << i))
+            pendingColor[i] = clearColor;
+    }
+    pendingColors |= colors;
+    if (depth) {
+        pendingDepth = YES;
+        pendingDepthValue = clearDepth;
+    }
+    if (stencil) {
+        pendingStencil = YES;
+        pendingStencilValue = clearStencil;
+    }
 }
 ENTRY(ClearColor) { clearColor = MTLClearColorMake(ARGF(0),ARGF(1),ARGF(2),ARGF(3)); }
 ENTRY(ClearDepth) { clearDepth = ARGD(0); }
@@ -455,7 +542,7 @@ static id<MTLRenderPipelineState> currentPipeline(void) {
             MTLRenderPipelineDescriptor *desc = pipelineDescriptor(key, vertex, fragment);
             NSError *issue = nil;
             uint64_t start = host_uptime_ns();
-            cached = makePipeline(desc, &issue);
+            cached = makePipeline(desc, program->cacheID, lookup, &issue);
             stats.pipelineNs += host_uptime_ns() - start;
             if (!cached)
                 stopMetal(issue.description ?: @"Scene pipeline creation failed");
@@ -538,13 +625,15 @@ static void encodeDraw(GLenum mode,unsigned first,unsigned count,GLenum type,uns
                                        slice->start - slice->binding, &slice->offset);
         }
         prepareBlocks();
-        startPass(0,NO,NO);
+        startPass(0, NO, NO, NO);
         int x = scissorTest ? MAX(scissor[0],0) : 0;
         int y = scissorTest ? MAX(scissor[1],0) : 0;
         int r = scissorTest ? MIN((int)passWidth,scissor[0]+scissor[2]) : (int)passWidth;
         int b = scissorTest ? MIN((int)passHeight,scissor[1]+scissor[3]) : (int)passHeight;
         if (r <= x || b <= y)
             return;
+        if (pendingWrites)
+            noteColorWrites();
         encodeState((MTLScissorRect){x, y, r-x, b-y});
         for (unsigned i = 0; i < program->inputCount; i++) {
             MTInputSlot input = program->inputs[i];
@@ -625,6 +714,7 @@ static void readback(id<MTLTexture> tex,unsigned level,unsigned slice,unsigned x
     if (bufferName(GL_PIXEL_PACK_BUFFER)) {
         MTGuestBuffer *pbo = bound(GL_PIXEL_PACK_BUFFER);
         checkRange(pbo,pointer,rows*pitch);
+        pbo->uniformBatch = 0;
         pbo->snapshot = nil;
         pointer += pbo->address;
     }
@@ -709,8 +799,12 @@ void mt_present(unsigned frame) {
         unsigned w = MIN(drawable.texture.width,(NSUInteger)llround(source.width*scale));
         unsigned h = MIN(drawable.texture.height,(NSUInteger)llround(source.height*scale));
         MTLViewport v = {(drawable.texture.width-w)/2,(drawable.texture.height-h)/2,w,h,0,1};
+        BOOL sourceFlip = outputImage ? flipY : YES;
+        // Mirror the viewport too, including a one-pixel asymmetric bar.
+        if (layerFlip)
+            v.originY = drawable.texture.height - v.height - v.originY;
         id<MTLCommandBuffer> final = [presenter encodeSource:source target:drawable.texture viewport:v
-                                      flipX:outputImage ? flipX : NO flipY:outputImage ? flipY : YES
+                                      flipX:(outputImage ? flipX : NO) flipY:(sourceFlip != layerFlip)
                                       linear:linearFilter || scale != 1];
         if (!final)
             stopMetal(@"Metal presentation failed");
@@ -775,6 +869,27 @@ void mt_present(unsigned frame) {
                 stats.drawableNs / 1e6, stats.submitNs / 1e6, stats.passes, stats.stateSkips,
                 stats.offsetChanges, stats.pairQueued, stats.pairWaitNs / 1e6, stats.warmQueued, stats.warmHits);
     }
+    if (reduceTraffic && report) {
+        fprintf(stderr, "[metal-traffic] frame=%u input=%lux%lu output=%lux%lu direct_fx=%d "
+                "flip_x=%d flip_y=%d merged_clears=%u query_joins=%u upload_slices=%u upload_encoders=%u "
+                "staged_bytes=%llu uniform_reuses=%u uniform_saved=%llu color_pixels=%llu "
+                "skipped_blits=%u skipped_pixels=%llu\n",
+                frame, (unsigned long)source.width, (unsigned long)source.height,
+                (unsigned long)drawable.texture.width, (unsigned long)drawable.texture.height,
+                shown && presenter.usedDirectScale, outputImage ? flipX : NO, outputImage ? flipY : YES,
+                traffic.mergedClears, traffic.joinedQueries, traffic.stagedUploads, traffic.uploadEncoders,
+                (unsigned long long)traffic.stagedBytes, traffic.uniformReuses,
+                (unsigned long long)traffic.uniformBytes, (unsigned long long)traffic.copiedPixels,
+                traffic.skippedBlits, (unsigned long long)traffic.skippedPixels);
+    }
+    if (asyncMetal && report) {
+        fprintf(stderr, "[metal-async] frame=%u layer_flip=%d shader_flip=%d signals=%u "
+                "page_reads=%u before_completion=%u page_reuse=%u omitted_attachments=%u "
+                "merged_copies=%u\n", frame, layerFlip, (outputImage ? flipY : YES) != layerFlip,
+                traffic.querySignals, traffic.pageReads, traffic.earlyReads, traffic.reusedPages,
+                traffic.omittedAttachments, traffic.mergedCopies);
+    }
+    traffic = (MTTrafficStats){0};
     if (scheduleMetal)
         reportSchedule(frame, report);
     stats = (MTFrameStats){0};

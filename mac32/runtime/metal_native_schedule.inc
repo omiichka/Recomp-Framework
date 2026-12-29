@@ -1,6 +1,19 @@
 // Scheduling is opt-in. Only the render thread edits these counters and
 // advances the frame ring. Metal handlers only signal their own groups.
-static BOOL scheduleMetal;
+static BOOL scheduleMetal, reduceTraffic, asyncMetal;
+static void finishVisibilityPage(void);
+static uint64_t streamBatch = 1;
+static unsigned queryDepthName;
+static BOOL clearPending;
+static void flushPendingClear(void);
+typedef struct {
+    unsigned mergedClears, joinedQueries, stagedUploads, uniformReuses, skippedBlits;
+    unsigned uploadEncoders, reusedPages, querySignals, pageReads, earlyReads;
+    unsigned omittedAttachments, mergedCopies;
+    uint64_t stagedBytes, uniformBytes, copiedPixels, skippedPixels;
+} MTTrafficStats;
+static MTTrafficStats traffic;
+
 enum { FrameLimit = 3 };
 static dispatch_group_t inFlight[FrameLimit];
 static unsigned frameSlot;
@@ -22,6 +35,16 @@ static void configureSchedule(void) {
 #if defined(RT32_METAL_SCHEDULING) && defined(RT32_METAL_BATCH)
     const char *value = getenv("RT32_METAL_SCHEDULING");
     scheduleMetal = !value || strcmp(value, "0") != 0;
+#ifdef RT32_METAL_BANDWIDTH
+    const char *bandwidth = getenv("RT32_METAL_BANDWIDTH");
+    reduceTraffic = scheduleMetal && (!bandwidth || strcmp(bandwidth, "0") != 0);
+#ifdef RT32_METAL_ASYNC
+    const char *asyncValue = getenv("RT32_METAL_ASYNC");
+    asyncMetal = reduceTraffic && (!asyncValue || strcmp(asyncValue, "0") != 0);
+    fprintf(stderr, "[metal-async] enabled=%d\n", asyncMetal);
+#endif
+    fprintf(stderr, "[metal-bandwidth] enabled=%d\n", reduceTraffic);
+#endif
     fprintf(stderr, "[metal-queue] scheduling=%d frame_limit=%u\n",
             scheduleMetal, scheduleMetal ? FrameLimit : 0u);
 #endif

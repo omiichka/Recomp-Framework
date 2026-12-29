@@ -7,6 +7,8 @@
 // The presenter owns no OpenGL objects. A future Metal scene pass can supply a private texture directly.
 @interface RT32MetalPresenter : NSObject
 @property(nonatomic, readonly) BOOL usedMetalFX;
+@property(nonatomic) BOOL allowDirectScale;
+@property(nonatomic, readonly) BOOL usedDirectScale;
 - (instancetype)initWithDevice:(id<MTLDevice>)device format:(MTLPixelFormat)format;
 - (id<MTLCommandBuffer>)encodeSource:(id<MTLTexture>)source
                              target:(id<MTLTexture>)target

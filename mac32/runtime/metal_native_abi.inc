@@ -311,6 +311,14 @@ BOOL mt_start(CAMetalLayer *layer) {
     idlePages[1] = [NSMutableArray array];
     if (batchMode) {
         configureSchedule();
+        const char *flipOption = getenv("RT32_METAL_LAYER_FLIP");
+        layerFlip = asyncMetal && (!flipOption || strcmp(flipOption, "0") != 0);
+        if (layerFlip)
+            surface.opaque = YES;
+        if (reduceTraffic && surface.opaque) {
+            surface.framebufferOnly = NO;
+            presenter.allowDirectScale = YES;
+        }
         openPipelineCache();
         fprintf(stderr, "[metal-batch] workers=%u encoder_cache=1 frame_timing=1\n", PairWorkers);
     }

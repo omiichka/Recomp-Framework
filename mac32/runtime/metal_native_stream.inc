@@ -56,10 +56,8 @@ static void retirePages(id<MTLCommandBuffer> work) {
 
 // The prefix lets Metal keep the original first vertex and base vertex.
 // Earlier slices may occupy that address space, but this draw never reads it.
-static id<MTLBuffer> reserveStream(NSUInteger bytes, NSUInteger prefix, NSUInteger *offset) {
+static id<MTLBuffer> reservePageRange(NSUInteger bytes, NSUInteger prefix, NSUInteger *offset) {
     NSUInteger extent = prefix + bytes;
-    stats.streamBytes += bytes;
-    stats.slices++;
     if (extent > LargePage) {
         *offset = prefix;
         return sharedBuffer(extent);
@@ -73,6 +71,12 @@ static id<MTLBuffer> reserveStream(NSUInteger bytes, NSUInteger prefix, NSUInteg
     *offset = cursor;
     writeCursor[kind] = (cursor + bytes + 255) & ~(NSUInteger)255;
     return writingPage[kind];
+}
+
+static id<MTLBuffer> reserveStream(NSUInteger bytes, NSUInteger prefix, NSUInteger *offset) {
+    stats.streamBytes += bytes;
+    stats.slices++;
+    return reservePageRange(bytes, prefix, offset);
 }
 
 static id<MTLBuffer> copyStream(const void *src, NSUInteger bytes, NSUInteger prefix, NSUInteger *offset) {

@@ -5,6 +5,7 @@ API_AVAILABLE(macos(13.0))
 - (id<MTLTexture>)scale:(id<MTLTexture>)source
                   width:(NSUInteger)width
                  height:(NSUInteger)height
+                 target:(id<MTLTexture>)target
                commands:(id<MTLCommandBuffer>)commands;
 @end
 
@@ -36,18 +37,13 @@ API_AVAILABLE(macos(13.0))
     id<MTLFXSpatialScaler> scaler = [desc newSpatialScalerWithDevice:source.device];
     if (!scaler)
         return;
-    MTLTextureDescriptor *image = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:source.pixelFormat
-                                                                                   width:width height:height mipmapped:NO];
-    image.usage = scaler.outputTextureUsage | MTLTextureUsageShaderRead;
-    image.storageMode = MTLStorageModePrivate;
-    _output = [source.device newTextureWithDescriptor:image];
-    if (_output)
-        _scaler = scaler;
+    _scaler = scaler;
 }
 
 - (id<MTLTexture>)scale:(id<MTLTexture>)source
                   width:(NSUInteger)width
                  height:(NSUInteger)height
+                 target:(id<MTLTexture>)target
                commands:(id<MTLCommandBuffer>)commands {
     if (source.width >= width || source.height >= height || source.pixelFormat != MTLPixelFormatBGRA8Unorm)
         return nil;
@@ -75,8 +71,28 @@ API_AVAILABLE(macos(13.0))
         source = _input;
     }
     _scaler.colorTexture = source;
-    _scaler.outputTexture = _output;
+    // A compatible full-size drawable can receive the exact same MetalFX
+    // output directly. Never retain a drawable in the reusable scaler.
+    MTLTextureUsage required = _scaler.outputTextureUsage;
+    BOOL direct = target && !target.framebufferOnly && target.storageMode == MTLStorageModePrivate &&
+                  target.textureType == MTLTextureType2D && target.sampleCount == 1 &&
+                  target.width == width && target.height == height &&
+                  target.pixelFormat == source.pixelFormat && (target.usage & required) == required;
+    // A direct frame needs no intermediate texture at display resolution.
+    if (!direct && !_output) {
+        MTLTextureDescriptor *image = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:source.pixelFormat
+                                                                                       width:width height:height mipmapped:NO];
+        image.usage = required | MTLTextureUsageShaderRead;
+        image.storageMode = MTLStorageModePrivate;
+        _output = [source.device newTextureWithDescriptor:image];
+        if (!_output)
+            return nil;
+    }
+    id<MTLTexture> output = direct ? target : _output;
+    _scaler.outputTexture = output;
     [_scaler encodeToCommandBuffer:commands];
-    return _output;
+    if (direct)
+        _scaler.outputTexture = _output;
+    return output;
 }
 @end

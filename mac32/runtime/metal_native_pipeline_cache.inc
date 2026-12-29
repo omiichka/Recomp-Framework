@@ -34,6 +34,12 @@ static NSData *digestForLayouts(NSData *bytes) {
     return [NSData dataWithBytes:hex length:64];
 }
 
+static void scheduleSave(unsigned seconds);
+static void logCacheError(const char *operation, NSError *issue);
+static BOOL replaceLayouts(void);
+static NSDictionary *segmentIndex;
+#include "metal_native_segments.inc"
+
 // Do not pass incomplete or corrupted layout records to Metal.
 static NSDictionary *loadRecipes(void) {
     NSDictionary *disk = [NSDictionary dictionaryWithContentsOfURL:recipesURL];
@@ -44,6 +50,11 @@ static NSDictionary *loadRecipes(void) {
     id stored = [NSPropertyListSerialization propertyListWithData:bytes options:0 format:NULL error:NULL];
     if (![stored isKindOfClass:NSDictionary.class])
         return @{};
+    if (asyncMetal && [stored[@"parts"] isKindOfClass:NSDictionary.class] &&
+        [stored[@"recipes"] isKindOfClass:NSDictionary.class]) {
+        segmentIndex = stored[@"parts"];
+        stored = stored[@"recipes"];
+    }
     NSMutableDictionary *result = [NSMutableDictionary dictionary];
     for (NSString *name in stored) {
         NSArray *items = stored[name];
@@ -92,16 +103,37 @@ static void openPipelineCache(void) {
             desc.url = nil;
         }
     }
-    writeArchive = [gpu newBinaryArchiveWithDescriptor:desc error:&issue];
-    if (scheduleMetal && !writeArchive && issue)
+    if (!asyncMetal)
+        writeArchive = [gpu newBinaryArchiveWithDescriptor:desc error:&issue];
+    if (!asyncMetal && scheduleMetal && !writeArchive && issue)
         fprintf(stderr, "[metal-cache] writer=%s code=%ld error=%s\n",
                 issue.domain.UTF8String, (long)issue.code, issue.localizedDescription.UTF8String);
-    priorRecipes = loadRecipes();
+    if (asyncMetal) {
+        NSURL *manifest = [dir URLByAppendingPathComponent:@"layouts-parts-v1.plist"];
+        BOOL legacy = ![fm fileExistsAtPath:manifest.path];
+        if (!legacy)
+            recipesURL = manifest;
+        priorRecipes = loadRecipes();
+        if (!legacy && !segmentIndex) {
+            // Recover from a broken manifest without changing the last
+            // usable monolithic cache from the older renderer.
+            recipesURL = [dir URLByAppendingPathComponent:@"layouts.plist"];
+            recipeCount = 0;
+            priorRecipes = loadRecipes();
+            legacy = YES;
+        }
+        indexSegments(segmentIndex, legacy);
+        segmentIndex = nil;
+        recipesURL = manifest;
+    } else {
+        priorRecipes = loadRecipes();
+    }
     savedRecipes = [priorRecipes mutableCopy];
     archiveQueue = dispatch_queue_create("mac32.pipelines.save", DISPATCH_QUEUE_SERIAL);
     warmQueue = dispatch_queue_create("mac32.pipelines.warm", DISPATCH_QUEUE_SERIAL);
     fprintf(stderr, "[metal-cache] archive=%d writable=%d variants=%u\n",
-            readArchive != nil, writeArchive != nil, recipeCount);
+            asyncMetal ? startupBinaries.count > 0 : readArchive != nil,
+            asyncMetal || writeArchive != nil, recipeCount);
 }
 
 static void savePipelines(void);
@@ -112,7 +144,8 @@ static void scheduleSave(unsigned seconds) {
     saveScheduled = YES;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, seconds * NSEC_PER_SEC), archiveQueue, ^{
         @autoreleasepool {
-            savePipelines();
+            if (saveScheduled)
+                savePipelines();
         }
     });
 }
@@ -147,7 +180,10 @@ static BOOL replaceArchive(void) {
 
 static BOOL replaceLayouts(void) {
     NSError *issue = nil;
-    NSData *bytes = [NSPropertyListSerialization dataWithPropertyList:savedRecipes
+    NSDictionary *manifest = savedRecipes;
+    if (asyncMetal)
+        manifest = @{@"parts":archiveNames, @"recipes":savedRecipes};
+    NSData *bytes = [NSPropertyListSerialization dataWithPropertyList:manifest
                        format:NSPropertyListBinaryFormat_v1_0 options:0 error:&issue];
     if (bytes) {
         NSDictionary *disk = @{@"layouts":bytes, @"digest":digestForLayouts(bytes)};
@@ -178,6 +214,10 @@ static void saveScheduledCache(void) {
 
 static void savePipelines(void) {
     saveScheduled = NO;
+    if (asyncMetal) {
+        publishSegments();
+        return;
+    }
     if (scheduleMetal) {
         saveScheduledCache();
         return;
@@ -199,13 +239,35 @@ static void savePipelines(void) {
     fprintf(stderr, "[metal-cache] variants=%u saved=%d binary=%d\n", recipeCount, saved, binary);
 }
 
+// Capture the last debounce window on a normal AppKit quit. Never block
+// shutdown indefinitely waiting for the driver or the filesystem.
+void mt_flush_pipeline_cache(void) {
+    if (!asyncMetal || !archiveQueue)
+        return;
+    dispatch_semaphore_t finished = dispatch_semaphore_create(0);
+    dispatch_async(archiveQueue, ^{
+        @autoreleasepool {
+            if (saveScheduled)
+                savePipelines();
+        }
+        dispatch_semaphore_signal(finished);
+    });
+    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 750 * NSEC_PER_MSEC);
+    if (dispatch_semaphore_wait(finished, deadline))
+        fprintf(stderr, "[metal-cache] shutdown flush still pending\n");
+}
+
 static void rememberPipeline(NSString *name, NSData *key, MTLRenderPipelineDescriptor *desc) {
-    if (!archiveQueue || !name)
+    if (!archiveQueue || !name || (asyncMetal && lookupBinary(name, key)))
         return;
     MTLRenderPipelineDescriptor *copy = [desc copy];
     copy.binaryArchives = @[];
     dispatch_async(archiveQueue, ^{
         @autoreleasepool {
+            if (asyncMetal) {
+                enqueueVariant(name, key, copy);
+                return;
+            }
             NSArray *known = savedRecipes[name] ?: @[];
             BOOL exists = [known containsObject:key];
             if (exists && readArchive)
@@ -233,9 +295,11 @@ static void rememberPipeline(NSString *name, NSData *key, MTLRenderPipelineDescr
     });
 }
 
-static id<MTLRenderPipelineState> makePipeline(MTLRenderPipelineDescriptor *desc, NSError **issue) {
-    if (readArchive) {
-        desc.binaryArchives = @[readArchive];
+static id<MTLRenderPipelineState> makePipeline(MTLRenderPipelineDescriptor *desc, NSString *name,
+                                               NSData *key, NSError **issue) {
+    id<MTLBinaryArchive> binary = lookupBinary(name, key);
+    if (binary) {
+        desc.binaryArchives = @[binary];
         id<MTLRenderPipelineState> state = [gpu newRenderPipelineStateWithDescriptor:desc error:issue];
         if (state)
             return state;
@@ -286,11 +350,11 @@ static void prepareWarmPipelines(MTProgram *p) {
                 memcpy(&layout, key.bytes, sizeof layout);
                 MTLRenderPipelineDescriptor *desc = pipelineDescriptor(layout, vertex->function, fragment->function);
                 NSError *issue = nil;
-                job->state = makePipeline(desc, &issue);
+                job->state = makePipeline(desc, cacheID, key, &issue);
                 dispatch_group_leave(job->ready);
                 // A warm hit bypasses rememberPipeline on the render thread.
                 // Rebuild a missing archive even when layouts survived.
-                if (scheduleMetal && job->state && !readArchive && writeArchive)
+                if (scheduleMetal && job->state && (asyncMetal || (!readArchive && writeArchive)))
                     rememberPipeline(cacheID, key, desc);
             }
         });

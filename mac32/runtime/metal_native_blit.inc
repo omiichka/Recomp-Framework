@@ -72,11 +72,21 @@ static BOOL clipAxis(int s0, int s1, int d0, int d1, int srcSize, int dstSize, i
 
 static void rawCopy(id<MTLTexture> from, MTAttachment src, MTLOrigin origin, MTLSize size,
                     id<MTLTexture> to, MTAttachment dst, MTLOrigin dest) {
-    id<MTLBlitCommandEncoder> blit = [batch() blitCommandEncoder];
+    id<MTLBlitCommandEncoder> blit = asyncMetal ? textureUploads : nil;
+    if (blit) {
+        traffic.mergedCopies++;
+    } else {
+        blit = [batch() blitCommandEncoder];
+        if (!blit)
+            stopMetal(@"Could not begin texture copy");
+        if (asyncMetal)
+            textureUploads = blit;
+    }
     [blit copyFromTexture:from sourceSlice:blitSlice(from,src) sourceLevel:src.level
              sourceOrigin:origin sourceSize:size toTexture:to destinationSlice:blitSlice(to,dst)
          destinationLevel:dst.level destinationOrigin:dest];
-    [blit endEncoding];
+    if (!asyncMetal)
+        [blit endEncoding];
 }
 
 // Sample exactly one mip and slice. A temporary copy avoids feedback when
@@ -174,6 +184,10 @@ static void transferColor(id<MTLTexture> from, MTAttachment src, id<MTLTexture> 
     id<MTLRenderPipelineState> pipeline = transferPipeline(to);
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
     attachPass(pass.colorAttachments[0],dst,NO);
+    if (reduceTraffic && !region.x && !region.y &&
+        region.width == MAX(1ul, to.width >> dst.level) &&
+        region.height == MAX(1ul, to.height >> dst.level))
+        pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
     id<MTLRenderCommandEncoder> render = [batch() renderCommandEncoderWithDescriptor:pass];
     if (!render)
         stopMetal(@"Could not begin offscreen transfer");
@@ -271,6 +285,31 @@ static id<MTLTexture> resolvePlane(MTAttachment src, unsigned mask) {
     return single;
 }
 
+// Equal generations mean a previous bitwise copy already established
+// equality. No resource aliasing: either endpoint can be written next.
+static BOOL redundantColorCopy(MTAttachment src, MTAttachment dst, MTBlitRegion region,
+                               id<MTLTexture> from, id<MTLTexture> to, BOOL raw) {
+    MTImage *destination = images[@(dst.name)];
+    uint64_t pixels = (uint64_t)region.width * region.height;
+    if (raw && !src.level && !dst.level && !src.layer && !dst.layer &&
+        from.textureType == MTLTextureType2D && to.textureType == MTLTextureType2D &&
+        !region.x && !region.y && !region.transform[2] && !region.transform[3] &&
+        region.width == from.width && region.height == from.height &&
+        from.width == to.width && from.height == to.height) {
+        MTImage *source = images[@(src.name)];
+        if (source->colorVersion && source->colorVersion == destination->colorVersion) {
+            traffic.skippedBlits++;
+            traffic.skippedPixels += pixels;
+            return YES;
+        }
+        destination->colorVersion = source->colorVersion;
+    } else {
+        changedImage(destination);
+    }
+    traffic.copiedPixels += pixels;
+    return NO;
+}
+
 static void copyArea(MTAttachment src, MTAttachment dst, MTBlitRect r, unsigned mask) {
     // Guest blits ignore a missing component on either side. An attached
     // object with no valid storage, on the other hand, needs diagnostics.
@@ -301,6 +340,8 @@ static void copyArea(MTAttachment src, MTAttachment dst, MTBlitRect r, unsigned 
     BOOL sameFormat = from.pixelFormat == to.pixelFormat;
     BOOL packed = from.pixelFormat == MTLPixelFormatDepth32Float_Stencil8;
     BOOL raw = translated && sameFormat && from != to && (!packed || mask == (GL_DEPTH_BUFFER_BIT|GL_STENCIL_BUFFER_BIT));
+    if (reduceTraffic && color && redundantColorCopy(src, dst, region, from, to, raw))
+        return;
     const char *route = raw ? "copy" : color ? "render" : "plane";
     static int trace = -1;
     static unsigned reports[3];

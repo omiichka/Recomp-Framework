@@ -1273,6 +1273,7 @@ void host_show_cursor(int show) {
 
 #ifdef RT32_NATIVE_METAL
 @interface RT32View : NSView
+@property(strong) CAMetalLayer *sceneLayer;
 #else
 @interface RT32View : NSOpenGLView
 #endif
@@ -1404,7 +1405,19 @@ void host_show_cursor(int show) {
     host_back_w = (int)drawable.width;
     host_back_h = (int)drawable.height;
 #ifdef RT32_NATIVE_METAL
-    mt_resize(host_back_w, host_back_h);
+    CAMetalLayer *scene = self.sceneLayer;
+    if (scene && (!CGSizeEqualToSize(scene.bounds.size, self.bounds.size) ||
+                  !CGSizeEqualToSize(scene.drawableSize, drawable))) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        scene.bounds = CGRectMake(0, 0, self.bounds.size.width, self.bounds.size.height);
+        scene.position = CGPointMake(CGRectGetMidX(self.layer.bounds), CGRectGetMidY(self.layer.bounds));
+        scene.contentsScale = drawable.width / MAX(1.0, self.bounds.size.width);
+        mt_resize(host_back_w, host_back_h);
+        [CATransaction commit];
+    } else {
+        mt_resize(host_back_w, host_back_h);
+    }
 #else
     if (host_gl_offthread)
         return;   // the render thread owns the context: no GL from here
@@ -1936,7 +1949,17 @@ static void confine_pointer(NSWindow *window) {
         return;
     }
     view.wantsLayer = YES;
-    view.layer = layer;
+    if (mt_flipped_layer()) {
+        // Flip just the presented pixels around the child layer's center.
+        // AppKit still owns an upright view for mouse mapping and the HUD.
+        view.layer = [CALayer layer];
+        view.sceneLayer = layer;
+        layer.anchorPoint = CGPointMake(0.5, 0.5);
+        layer.transform = CATransform3DMakeScale(1, -1, 1);
+        [view.layer addSublayer:layer];
+    } else {
+        view.layer = layer;
+    }
 #else
     RT32View *view = [[RT32View alloc] initWithFrame:frame pixelFormat:pixel_format];
     view.wantsBestResolutionOpenGLSurface = YES;   // full-resolution GL surface; engine sizes are backing pixels
@@ -1959,6 +1982,11 @@ static void confine_pointer(NSWindow *window) {
     self.window.acceptsMouseMovedEvents = YES;
     [NSApp activateIgnoringOtherApps:YES];
 }
+#ifdef RT32_NATIVE_METAL
+- (void)applicationWillTerminate:(NSNotification *)notification {
+    mt_flush_pipeline_cache();
+}
+#endif
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)application {
     return YES;
 }

@@ -8,6 +8,7 @@ typedef struct {
 @interface MTImage : NSObject {
 @public
     id<MTLTexture> tex;
+    uint64_t colorVersion;
     GLenum target, format;
     MTFilter filter;
     id<MTLSamplerState> sampling;
@@ -52,6 +53,14 @@ typedef struct {
     return self;
 }
 @end
+
+// Only full level-zero copies propagate a version. All other writes
+// invalidate any known equivalence, including writes to a different mip.
+static uint64_t nextColorVersion;
+static void changedImage(MTImage *im) {
+    if (reduceTraffic && im)
+        im->colorVersion = ++nextColorVersion;
+}
 
 static MTTarget *readTarget, *drawTarget, *windowTarget;
 static GLuint currentUnit, renderbuffer, samplerUnits[32];
@@ -222,7 +231,11 @@ static void allocateImage(MTImage *im, GLenum target, GLenum format, unsigned w,
     d.pixelFormat = pixel;
     d.sampleCount = MAX(samples, 1u);
     d.storageMode = MTLStorageModePrivate;
-    d.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+    // Every view here retains its parent pixel format. Leave private
+    // targets eligible for the GPU's lossless texture compression.
+    d.usage = MTLTextureUsageShaderRead;
+    if (!reduceTraffic)
+        d.usage |= MTLTextureUsagePixelFormatView;
     if (!compressed && pixel != MTLPixelFormatA8Unorm)
         d.usage |= MTLTextureUsageRenderTarget;
     if (samples <= 1 && target != GL_RENDERBUFFER)
@@ -231,6 +244,7 @@ static void allocateImage(MTImage *im, GLenum target, GLenum format, unsigned w,
 #ifdef RT32_METAL_TEXTURE_LEVELS
     im->writtenLevels = 0;
 #endif
+    changedImage(im);
     im->tex = [gpu newTextureWithDescriptor:d];
     if (!im->tex)
         stopMetal([NSString stringWithFormat:@"Texture creation failed %ux%ux%u format=0x%x", w,h,z,format]);
@@ -396,13 +410,35 @@ static void upload(CPU *c, BOOL sub, BOOL compressed, BOOL volume) {
     }
     const uint8_t *src = G2H(pointer+skip);
     unsigned aligned = (line+255u)&~255u;
-    id<MTLBuffer> staging = [gpu newBufferWithLength:(NSUInteger)aligned*rows*depth options:MTLResourceStorageModeShared];
+    NSUInteger stagingBytes = (NSUInteger)aligned * rows * depth;
+    NSUInteger stagingOffset = 0;
+    id<MTLBuffer> staging;
+    if (reduceTraffic && stagingBytes <= LargePage) {
+        // Keep texture and geometry byte counts distinct, while sharing
+        // their aligned bump allocator and GPU completion lifetime.
+        staging = reservePageRange(stagingBytes, 0, &stagingOffset);
+        traffic.stagedUploads++;
+        traffic.stagedBytes += stagingBytes;
+    } else {
+        staging = sharedBuffer(stagingBytes);
+    }
     if (!staging)
         stopMetal(@"Staging allocation failed");
+    uint8_t *baseOut = (uint8_t *)staging.contents + stagingOffset;
+    BOOL conversion = signedStorage || (!compressed && bpp == 4 &&
+        (kind == GL_UNSIGNED_BYTE || kind == GL_UNSIGNED_INT_8_8_8_8_REV) &&
+        (format == GL_RGBA || format == GL_RGB || format == GL_BGR)) ||
+        (!compressed && kind == GL_FLOAT && bpp == channels*2);
     for (unsigned k = 0; k < depth; k++) {
+        if (reduceTraffic && !conversion && (compressed || sourceBytes == bpp) &&
+            pitch == line && line == aligned) {
+            memcpy(baseOut + (NSUInteger)k * rows * aligned, src + (NSUInteger)k * plane,
+                   (NSUInteger)rows * line);
+            continue;
+        }
         for (unsigned row = 0; row < rows; row++) {
             const uint8_t *in = src+k*plane+row*pitch;
-            uint8_t *out = (uint8_t *)staging.contents+(k*rows+row)*aligned;
+            uint8_t *out = baseOut + ((NSUInteger)k * rows + row) * aligned;
             if (signedStorage) {
                 uploadSignedRow(out, in, w, im->format, format, kind, channels, sourceBytes);
             } else if (!compressed && bpp == 4 && (kind == GL_UNSIGNED_BYTE || kind == GL_UNSIGNED_INT_8_8_8_8_REV) &&
@@ -423,14 +459,25 @@ static void upload(CPU *c, BOOL sub, BOOL compressed, BOOL volume) {
         }
     }
     endPass();
-    id<MTLBlitCommandEncoder> blit = [batch() blitCommandEncoder];
+    id<MTLBlitCommandEncoder> blit = textureUploads;
+    if (!blit) {
+        blit = [batch() blitCommandEncoder];
+        if (!blit)
+            stopMetal(@"Could not begin texture upload");
+        if (reduceTraffic) {
+            textureUploads = blit;
+            traffic.uploadEncoders++;
+        }
+    }
+    changedImage(im);
     BOOL array = target == GL_TEXTURE_2D_ARRAY;
     for (unsigned i = 0; i < (array ? depth : 1); i++)
-        [blit copyFromBuffer:staging sourceOffset:i*aligned*rows sourceBytesPerRow:aligned
+        [blit copyFromBuffer:staging sourceOffset:stagingOffset+(NSUInteger)i*aligned*rows sourceBytesPerRow:aligned
          sourceBytesPerImage:volume && !array ? aligned*rows : 0 sourceSize:MTLSizeMake(w,h,array ? 1 : depth)
          toTexture:tex destinationSlice:array ? z+i : cubeSlice(target) destinationLevel:level
          destinationOrigin:MTLOriginMake(x,y,array ? 0 : z)];
-    [blit endEncoding];
+    if (!reduceTraffic)
+        [blit endEncoding];
 #ifdef RT32_METAL_TEXTURE_LEVELS
     markLevelWritten(im, level);
 #endif
@@ -439,7 +486,7 @@ static void upload(CPU *c, BOOL sub, BOOL compressed, BOOL volume) {
     // Loading screens may upload thousands of mips without presenting.
     // Bound the staging memory retained by unsubmitted command buffers.
     static NSUInteger pending;
-    pending += staging.length;
+    pending += stagingBytes;
     if (pending >= 32u*1024*1024) {
         submit(NO);
         pending = 0;
@@ -487,6 +534,7 @@ ENTRY(BindSampler) {
 }
 ENTRY(GenerateMipmap) {
     endPass();
+    changedImage(imageFor(ARG(0)));
     id<MTLBlitCommandEncoder> blit = [batch() blitCommandEncoder];
 #ifdef RT32_METAL_TEXTURE_LEVELS
     MTImage *im = imageFor(ARG(0));
@@ -658,7 +706,7 @@ ENTRY(BindFramebuffer) {
     if (ARG(0) != GL_READ_FRAMEBUFFER && t != drawTarget) {
         // Hand off a large group at an existing pass boundary, at most
         // once per frame. Never split the middle of a visibility query.
-        if (scheduleMetal && encodedQueries >= 32 && !queueStats.early && !activeVisibility) {
+        if (scheduleMetal && encodedQueries >= (reduceTraffic ? 1u : 32u) && !queueStats.early && !activeVisibility) {
             queueStats.early++;
             submit(NO);
         } else {

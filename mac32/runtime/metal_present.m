@@ -103,10 +103,22 @@ static NSString *const present_source =
         return nil;
     commands.label = @"mac32 present";
     _usedMetalFX = NO;
+    _usedDirectScale = NO;
 #if defined(RT32_METAL_GROUPS) || defined(RT32_NATIVE_METAL)
     if (@available(macOS 13.0, *)) {
+        BOOL covers = !viewport.originX && !viewport.originY &&
+                      viewport.width == target.width && viewport.height == target.height;
+        BOOL direct = self.allowDirectScale && covers && !flipX && !flipY;
         id<MTLTexture> scaled = [(RT32Spatial *)_spatial scale:source width:(NSUInteger)viewport.width
-                                                       height:(NSUInteger)viewport.height commands:commands];
+                                                       height:(NSUInteger)viewport.height
+                                                       target:direct ? target : nil commands:commands];
+        if (scaled == target) {
+            _usedMetalFX = YES;
+            _usedDirectScale = YES;
+            return commands;
+        }
+        if (self.allowDirectScale && covers)
+            pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
         if (scaled) {
             source = scaled;
             linear = NO;

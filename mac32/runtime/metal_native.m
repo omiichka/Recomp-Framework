@@ -86,7 +86,14 @@ static void stopMetal(NSString *reason) {
 #include "metal_native_stream.inc"
 #include "metal_native_schedule.inc"
 
+// Only adjacent uploads share an encoder. Every other encoder and every
+// submit obtains its command buffer through batch(), the ordering barrier.
+static id<MTLBlitCommandEncoder> textureUploads;
 static id<MTLCommandBuffer> batch(void) {
+    if (textureUploads) {
+        [textureUploads endEncoding];
+        textureUploads = nil;
+    }
     if (!commands) {
         if (scheduleMetal)
             acquireFrameSlot();
@@ -99,8 +106,12 @@ static id<MTLCommandBuffer> batch(void) {
 }
 
 static void endPass(void) {
+    if (clearPending)
+        flushPendingClear();
     [encoder endEncoding];
     encoder = nil;
+    if (asyncMetal && visibilityPage)
+        finishVisibilityPage();
     if (scheduleMetal) {
         visibilityPage = nil;
         nextVisibility = 0;
@@ -138,6 +149,7 @@ static id submit(BOOL wait) {
     [work commit];
     stats.submitNs += host_uptime_ns() - before;
     commands = nil;
+    streamBatch++;
     if (scheduleMetal) {
         if (wait)
             awaitCompletion(lastCompletion, DISPATCH_TIME_FOREVER, &queueStats.finishNs);
@@ -151,6 +163,11 @@ static id submit(BOOL wait) {
 id<MTLCommandQueue> mt_scene_queue(void) {
     return queue;
 }
+static BOOL layerFlip;
+BOOL mt_flipped_layer(void) {
+    return layerFlip;
+}
+
 BOOL mt_used_fx(void) {
     return presenter.usedMetalFX;
 }
@@ -161,6 +178,11 @@ BOOL mt_used_fx(void) {
     id<MTLBuffer> snapshot;
     BOOL mapped, streaming, explicitAppleFlush;
     unsigned dirtyStart, dirtyEnd;
+    // The active stream pages own this slice until submit. Never dereference
+    // it after the batch number changes, even when the buffer was untouched.
+    __unsafe_unretained id<MTLBuffer> uniformPage;
+    uint64_t uniformBatch;
+    NSUInteger uniformOffset, uniformSize;
 }
 @end
 @implementation MTGuestBuffer
@@ -174,6 +196,7 @@ BOOL mt_used_fx(void) {
 // GPU allocation already referenced by an earlier draw. Replacing the whole
 // store can instead drop its reference and let Metal retain in-flight versions.
 static void changed(MTGuestBuffer *b, unsigned start, unsigned size) {
+    b->uniformBatch = 0;
     if (!size || !b->snapshot)
         return;
     // A mapped streaming store is read directly from guest memory when a
@@ -285,6 +308,7 @@ ENTRY(BindBufferBase) {
 }
 ENTRY(BufferData) {
     MTGuestBuffer *b = bound(ARG(0));
+    b->uniformBatch = 0;
     b->streaming = fastBuffers && b->address && b->length == ARG(1);
     if (b->address)
         gfree(b->address);
@@ -319,6 +343,7 @@ static uint32_t mapBuffer(GLenum target, unsigned off, unsigned n, unsigned flag
     // A first write to a static mesh can still use a persistent snapshot.
     // Rewritten stores and unsynchronized maps use draw-local slices.
     if (flags & GL_MAP_WRITE_BIT) {
+        b->uniformBatch = 0;
         stats.mappedBytes += n;
         BOOL wholeWrite = b->snapshot && n >= b->length/2 && !(flags & GL_MAP_FLUSH_EXPLICIT_BIT);
         if (fastBuffers && (wholeWrite || (flags & GL_MAP_UNSYNCHRONIZED_BIT)))

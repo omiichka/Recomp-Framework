@@ -1,9 +1,12 @@
 // Each encoder owns a fresh page. Metal can clear visibility storage at
 // pass boundaries, so a query crossing a blit or clear gets another slot.
 enum { VisibilitySlots = 512 };
+#include "metal_native_query_page.inc"
+
 @interface MTVisibilityPart : NSObject {
 @public
     id<MTLBuffer> page;
+    MTQueryPage *snapshot;
     NSUInteger offset;
     dispatch_group_t done;
     MTVisibilityPart *previous;
@@ -22,17 +25,26 @@ enum { VisibilitySlots = 512 };
 @end
 
 static id<MTLBuffer> beginVisibilityPage(void) {
-    if (!activeVisibility)
+    // A visibility buffer must be attached before opening the encoder.
+    // Anticipate the last query depth target to avoid a full store/reload
+    // of the scene just to enable the first visibility slot.
+    BOOL anticipate = !asyncMetal && reduceTraffic && queryDepthName && drawTarget->depth.name == queryDepthName;
+    if (!activeVisibility && !anticipate)
         return nil;
-    visibilityPage = sharedBuffer(VisibilitySlots * sizeof(uint64_t));
+    visibilityPage = asyncMetal ? acquireVisibility() : sharedBuffer(VisibilitySlots * sizeof(uint64_t));
     memset(visibilityPage.contents, 0, visibilityPage.length);
     queueStats.pages++;
     return visibilityPage;
 }
 
 static void encodeVisibility(void) {
+    if (reduceTraffic)
+        queryDepthName = drawTarget->depth.name;
     MTVisibilityPart *part = [MTVisibilityPart new];
-    part->page = visibilityPage;
+    if (asyncMetal)
+        part->snapshot = openQueries;
+    else
+        part->page = visibilityPage;
     part->offset = nextVisibility;
     part->done = sceneCompletion();
     part->previous = activeVisibility->tail;
@@ -50,6 +62,8 @@ static void beginVisibility(GLuint name) {
         endPass();
         return;
     }
+    if (!nextVisibility)
+        traffic.joinedQueries++;
     queueStats.sharedPass++;
     encodeVisibility();
 }
@@ -82,13 +96,19 @@ static BOOL visibilityResult(GLuint name, BOOL poll) {
     }
     unsigned before = stats.syncCount;
     for (MTVisibilityPart *part = query->tail; part; part = part->previous) {
+        dispatch_group_t ready = part->snapshot ? part->snapshot->ready : part->done;
         if (poll) {
-            if (!signaled(part->done)) {
+            if (!signaled(ready)) {
                 queueStats.pollMisses++;
                 return NO;
             }
         } else {
-            awaitCompletion(part->done, DISPATCH_TIME_FOREVER, &queueStats.queryNs);
+            awaitCompletion(ready, DISPATCH_TIME_FOREVER, &queueStats.queryNs);
+            if (part->snapshot) {
+                traffic.pageReads++;
+                if (!signaled(part->done))
+                    traffic.earlyReads++;
+            }
         }
     }
     if (poll)
@@ -101,8 +121,9 @@ static BOOL visibilityResult(GLuint name, BOOL poll) {
     // Preserve the existing Boolean result across all parts. Retain the
     // answer for repeated reads, freeing the backing pages after first use.
     for (MTVisibilityPart *part = query->tail; part; part = part->previous) {
-        const uint8_t *bytes = part->page.contents;
-        if (*(const uint64_t *)(bytes + part->offset)) {
+        NSUInteger slot = part->offset / sizeof(uint64_t);
+        const uint64_t *legacy = part->page.contents;
+        if (part->snapshot ? part->snapshot->values[slot] : legacy[slot]) {
             query->visible = YES;
             break;
         }
