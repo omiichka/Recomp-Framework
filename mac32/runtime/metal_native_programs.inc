@@ -1,4 +1,23 @@
 #include "metal_compiler_bytes.h"
+#import <dispatch/dispatch.h>
+
+#ifdef RT32_METAL_PARALLEL_SHADERS
+static const BOOL parallelShaders = YES;
+#else
+static const BOOL parallelShaders = NO;
+#endif
+
+// Reflection must be ready at link time. Metal functions only have to be
+// ready at the first pipeline creation, so the two stages can build together.
+@interface MTStageBuild : NSObject {
+@public
+    dispatch_group_t ready;
+    id<MTLFunction> function;
+    NSString *failure;
+}
+@end
+@implementation MTStageBuild
+@end
 @interface MTGuestShader : NSObject {
 @public
     GLenum type;
@@ -12,7 +31,7 @@
     MTGuestShader *vs, *fs;
     NSMutableDictionary *attributes, *outputs, *pipelines, *locations, *values, *blockIndices;
     NSDictionary *stages[2];
-    id<MTLFunction> functions[2];
+    MTStageBuild *builds[2];
     unsigned bufferPoints[64];
     unsigned generation;
 }
@@ -37,13 +56,13 @@ static NSFileHandle *requests;
 static FILE *responses;
 static NSMutableDictionary *functionsBySource;
 
-static NSDictionary *compilePair(NSDictionary *input) {
+static NSDictionary *requestPair(NSDictionary *input) {
     if (!compiler) {
         compiler = [NSTask new];
         compiler.executableURL = [NSURL fileURLWithPath:@"/usr/bin/python3"];
         NSString *script = [[NSString alloc] initWithBytes:metal_compiler_py length:metal_compiler_py_len
                                                  encoding:NSUTF8StringEncoding];
-        compiler.arguments = @[@"-I", @"-u", @"-c", script];
+        compiler.arguments = @[@"-I", @"-u", @"-c", script, parallelShaders ? @"parallel" : @"serial"];
         NSPipe *send = [NSPipe pipe];
         NSPipe *receive = [NSPipe pipe];
         compiler.standardInput = send;
@@ -75,6 +94,77 @@ static NSDictionary *compilePair(NSDictionary *input) {
     return json;
 }
 
+static NSDictionary *compilePair(NSDictionary *input) {
+    // BindFragDataLocation can mutate outputs on a later relink. Freeze
+    // that part of the key before it enters the cache.
+    static NSCache *links;
+    if (parallelShaders && !links) {
+        links = [NSCache new];
+        links.countLimit = 256;
+    }
+    NSArray *key = @[input[@"vert"], input[@"frag"], [input[@"outputs"] copy]];
+    NSDictionary *pair = [links objectForKey:key];
+    if (pair) {
+        stats.pairHits++;
+        return pair;
+    }
+    uint64_t start = host_uptime_ns();
+    pair = requestPair(input);
+    stats.translationNs += host_uptime_ns() - start;
+    if ([pair[@"cache_hit"] boolValue])
+        stats.diskHits++;
+    else
+        stats.translations++;
+    [links setObject:pair forKey:key];
+    return pair;
+}
+
+static MTStageBuild *buildStage(NSString *source, unsigned stage) {
+    if (!functionsBySource)
+        functionsBySource = [NSMutableDictionary dictionary];
+    MTStageBuild *job = functionsBySource[source];
+    if (job)
+        return job;
+
+    job = [MTStageBuild new];
+    job->ready = dispatch_group_create();
+    NSString *entry = stage ? @"scene_frag" : @"scene_vert";
+    MTLCompileOptions *options = [MTLCompileOptions new];
+    options.fastMathEnabled = NO;
+    options.preserveInvariance = YES;
+    stats.functionBuilds++;
+    if (parallelShaders) {
+        dispatch_group_enter(job->ready);
+        [gpu newLibraryWithSource:source options:options completionHandler:^(id<MTLLibrary> library, NSError *error) {
+            job->function = [library newFunctionWithName:entry];
+            if (!job->function)
+                job->failure = error.description ?: @"Missing translated entry point";
+            dispatch_group_leave(job->ready);
+        }];
+    } else {
+        NSError *issue = nil;
+        uint64_t start = host_uptime_ns();
+        id<MTLLibrary> library = [gpu newLibraryWithSource:source options:options error:&issue];
+        job->function = [library newFunctionWithName:entry];
+        stats.functionWaitNs += host_uptime_ns() - start;
+        if (!job->function)
+            stopMetal(issue.description ?: @"Missing translated entry point");
+    }
+    functionsBySource[source] = job;
+    return job;
+}
+
+static id<MTLFunction> stageFunction(MTStageBuild *job) {
+    if (parallelShaders) {
+        uint64_t start = host_uptime_ns();
+        dispatch_group_wait(job->ready, DISPATCH_TIME_FOREVER);
+        stats.functionWaitNs += host_uptime_ns() - start;
+        if (!job->function)
+            stopMetal(job->failure);
+    }
+    return job->function;
+}
+
 static NSNumber *locationFor(MTProgram *p, NSString *name) {
     if (!p->locations[name])
         p->locations[name] = @(p->locations.count);
@@ -83,22 +173,7 @@ static NSNumber *locationFor(MTProgram *p, NSString *name) {
 
 static void reflectStage(MTProgram *p, unsigned stage, NSDictionary *info) {
     p->stages[stage] = info;
-    NSString *source = info[@"msl"];
-    if (!functionsBySource)
-        functionsBySource = [NSMutableDictionary dictionary];
-    id<MTLFunction> fn = functionsBySource[source];
-    if (!fn) {
-        NSError *issue = nil;
-        MTLCompileOptions *options = [MTLCompileOptions new];
-        options.fastMathEnabled = NO;
-        options.preserveInvariance = YES;
-        id<MTLLibrary> lib = [gpu newLibraryWithSource:source options:options error:&issue];
-        fn = [lib newFunctionWithName:stage ? @"scene_frag" : @"scene_vert"];
-        if (!fn)
-            stopMetal(issue.description ?: @"Missing translated entry point");
-        functionsBySource[source] = fn;
-    }
-    p->functions[stage] = fn;
+    p->builds[stage] = buildStage(info[@"msl"], stage);
     if (!stage)
         for (NSDictionary *a in info[@"inputs"])
             if (!p->attributes[a[@"name"]])
@@ -261,10 +336,18 @@ ENTRY(UniformMatrix2fv) { uniformData(c,4,YES); }
 ENTRY(UniformMatrix3fv) { uniformData(c,9,YES); }
 ENTRY(UniformMatrix4fv) { uniformData(c,16,YES); }
 
-static id<MTLBuffer> plainBlock(NSDictionary *info, NSDictionary *block) {
+static id<MTLBuffer> plainBlock(NSDictionary *info, NSDictionary *block, NSUInteger *offset) {
     unsigned length = [block[@"block_size"] unsignedIntValue];
-    id<MTLBuffer> buf = [gpu newBufferWithLength:MAX(length,16u) options:MTLResourceStorageModeShared];
-    memset(buf.contents,0,buf.length);
+    NSUInteger size = MAX(length, 16u);
+    id<MTLBuffer> buf;
+    if (fastBuffers) {
+        buf = reserveStream(size, 0, offset);
+    } else {
+        buf = sharedBuffer(size);
+        stats.otherBytes += size;
+    }
+    uint8_t *dst = (uint8_t *)buf.contents + *offset;
+    memset(dst, 0, size);
     for (NSDictionary *m in info[@"types"][block[@"type"]][@"members"]) {
         id value = program->values[program->locations[m[@"name"]]];
         unsigned off = [m[@"offset"] unsignedIntValue];
@@ -272,7 +355,7 @@ static id<MTLBuffer> plainBlock(NSDictionary *info, NSDictionary *block) {
             continue;
         if ([value isKindOfClass:NSNumber.class]) {
             if (off+4 <= length)
-                *(uint32_t *)((uint8_t *)buf.contents+off) = [value unsignedIntValue];
+                *(uint32_t *)(dst+off) = [value unsignedIntValue];
             continue;
         }
         NSData *bytes = value;
@@ -282,7 +365,7 @@ static id<MTLBuffer> plainBlock(NSDictionary *info, NSDictionary *block) {
         if (!stride)
             stride = width;
         for (unsigned i = 0; width && i+width <= bytes.length && off+width <= length; i += width, off += stride)
-            memcpy((uint8_t *)buf.contents+off,(const uint8_t *)bytes.bytes+i,width);
+            memcpy(dst+off,(const uint8_t *)bytes.bytes+i,width);
     }
     return buf;
 }
@@ -293,18 +376,26 @@ static void bindStage(unsigned stage) {
         NSString *name = block[@"name"];
         unsigned slot = [block[@"binding"] unsignedIntValue];
         id<MTLBuffer> data;
-        if ([name isEqual:@"RT32Plain"])
-            data = plainBlock(info,block);
-        else {
+        NSUInteger offset = 0;
+        if ([name isEqual:@"RT32Plain"]) {
+            data = plainBlock(info, block, &offset);
+        } else {
             unsigned index = [program->blockIndices[name] unsignedIntValue];
-            data = freeze(buffers[@(uniformPoints[program->bufferPoints[index]])]);
+            MTGuestBuffer *buffer = buffers[@(uniformPoints[program->bufferPoints[index]])];
+            NSUInteger length = [block[@"block_size"] unsignedIntegerValue];
+            if (!buffer || !buffer->length || buffer->length < length)
+                stopMetal([NSString stringWithFormat:@"Missing or short uniform buffer %@",name]);
+            if (buffer->streaming)
+                data = copyStream(G2H(buffer->address), length ?: buffer->length, 0, &offset);
+            else
+                data = buffer->snapshot;
         }
-        if (!data || data.length < [block[@"block_size"] unsignedIntegerValue])
-            stopMetal([NSString stringWithFormat:@"Missing or short uniform buffer %@",name]);
+        if (!data)
+            stopMetal([NSString stringWithFormat:@"Missing uniform storage %@",name]);
         if (stage)
-            [encoder setFragmentBuffer:data offset:0 atIndex:slot];
+            [encoder setFragmentBuffer:data offset:offset atIndex:slot];
         else
-            [encoder setVertexBuffer:data offset:0 atIndex:slot];
+            [encoder setVertexBuffer:data offset:offset atIndex:slot];
     }
     for (NSDictionary *binding in info[@"textures"]) {
         unsigned slot = [binding[@"binding"] unsignedIntValue];

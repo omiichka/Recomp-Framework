@@ -854,7 +854,16 @@ void I__CGAssociateMouseAndMouseCursorPosition(CPU *c) {   // false while the ga
     }
     RET(host_mouse_follow(on));
 }
+#ifdef RT32_METAL_WINDOW_INPUT
+static int warp_window_pointer(float x, float y);
+#endif
 void I__CGWarpMouseCursorPosition(CPU *c) {
+#ifdef RT32_METAL_WINDOW_INPUT
+    if (rt_game_fullscreen && !rt_mouse_detached) {
+        RET(warp_window_pointer(ARGF(0), ARGF(1)));
+        return;
+    }
+#endif
     RET(host_mouse_warp(ARGF(0), ARGF(1)));
 }
 void I__CGSetLocalEventsSuppressionInterval(CPU *c) {
@@ -1130,6 +1139,49 @@ static void win_rect_default(void) {
         g_win_rect[3] = (int16_t)rt32_game.width;
     }
 }
+#ifdef RT32_METAL_WINDOW_INPUT
+// AppKit has already removed backing scale and letterboxing. Carbon sees
+// the guest's window, whose size may differ from the engine's render size.
+static float window_axis(float position, int render_size, int window_size) {
+    float mapped = position * (float)window_size / (float)render_size;
+    if (mapped < 0)
+        return 0;
+    if (mapped > window_size - 1)
+        return (float)(window_size - 1);
+    return mapped;
+}
+
+static void window_pointer(float *x, float *y) {
+    extern volatile int gl_engine_w, gl_engine_h;
+    int width = g_win_rect[3] - g_win_rect[1];
+    int height = g_win_rect[2] - g_win_rect[0];
+    int render_width = gl_engine_w;
+    int render_height = gl_engine_h;
+    if (!rt_game_fullscreen || width <= 0 || height <= 0 || render_width <= 0 || render_height <= 0)
+        return;
+    static int last_width, last_height, last_render_width, last_render_height;
+    if (width != last_width || height != last_height ||
+        render_width != last_render_width || render_height != last_render_height) {
+        fprintf(stderr, "[metal-input] render=%dx%d window=%dx%d\n", render_width, render_height, width, height);
+        last_width = width;
+        last_height = height;
+        last_render_width = render_width;
+        last_render_height = render_height;
+    }
+    *x = window_axis(*x, render_width, width);
+    *y = window_axis(*y, render_height, height);
+}
+
+static int warp_window_pointer(float x, float y) {
+    extern int rt32_warp_viewport(double u, double v);
+    int width = g_win_rect[3] - g_win_rect[1];
+    int height = g_win_rect[2] - g_win_rect[0];
+    if (width <= 0 || height <= 0)
+        return host_mouse_warp(x, y);
+    return rt32_warp_viewport((x - g_win_rect[1]) / width, (y - g_win_rect[0]) / height);
+}
+#endif
+
 void I__GetMBarHeight(CPU *c) {
     RET(0);
 }
@@ -1181,6 +1233,9 @@ static volatile float mouse_lx;
 static volatile float mouse_ly;
 static volatile uint32_t mouse_buttons;
 void rt_mouse_state(float lx, float ly, uint32_t buttons) {
+#ifdef RT32_METAL_WINDOW_INPUT
+    window_pointer(&lx, &ly);
+#endif
     mouse_lx = lx;
     mouse_ly = ly;
     mouse_buttons = buttons;
@@ -3406,6 +3461,10 @@ void rt_carbon_key(uint16_t keycode, uint8_t ch, uint32_t mods, int down) {   //
 // host thread
 void rt_carbon_mouse(uint32_t kind, float lx, float ly, float dx, float dy, int button, int clicks, int wheel,
                      uint32_t mods) {
+#ifdef RT32_METAL_WINDOW_INPUT
+    // Keep relative movement in device units for mouse look.
+    window_pointer(&lx, &ly);
+#endif
     pthread_mutex_lock(&cev_lock);
     if (kind == 5 || kind == 6) {   // coalesce moves: extend a queued move instead of flooding the queue
         uint32_t last = (cev_tail - 1) & 255;

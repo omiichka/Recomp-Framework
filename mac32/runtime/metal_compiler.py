@@ -1,4 +1,6 @@
 """Private line-oriented shader compiler for the mac32 Metal backend."""
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -68,6 +70,32 @@ def assign_slots(path, outputs):
     path.write_bytes(struct.pack(f"<{len(words)}I", *words))
 
 
+# Stage reuse is valid only after the pair has been linked and decorated.
+# Varying locations and fragment output assignments are part of the bytes.
+workers = ThreadPoolExecutor(max_workers=2) if sys.argv[1:] == ["parallel"] else None
+
+
+def compile_stage(stage, binary, tool):
+    cross_path, _ = tool
+    with tempfile.TemporaryDirectory(dir=cache) as folder:
+        root = Path(folder)
+        path = root / (stage + ".spv")
+        path.write_bytes(binary)
+        info = json.loads(run(root, cross_path, path, "--reflect"))
+        if any(info.get(k) for k in ("ssbos", "images", "separate_images", "separate_samplers")):
+            raise ValueError("Unsupported shader resources")
+        if any(item.get("array") for item in info.get("textures", []) + info.get("ubos", [])):
+            raise ValueError("Descriptor arrays need consecutive Metal binding slots")
+        opts = ["--fixup-clipspace", "--flip-vert-y"] if stage == "vert" else []
+        info["msl"] = run(root, cross_path, path, "--msl", "--msl-version", "20100",
+                          "--msl-decoration-binding", *opts, "--rename-entry-point",
+                          "main", "scene_" + stage, stage).decode()
+        return info
+
+
+cached_stage = lru_cache(maxsize=256)(compile_stage)
+
+
 def translate(request):
     if not glslang or not cross:
         raise RuntimeError("Missing shader tools. Install glslang and spirv-cross.")
@@ -76,27 +104,31 @@ def translate(request):
     cache.mkdir(parents=True, exist_ok=True)
     file = cache / (key + ".json")
     if file.exists():
-        return json.loads(file.read_bytes())
+        try:
+            cached = json.loads(file.read_bytes())
+            if all(isinstance(cached.get(stage, {}).get("msl"), str) for stage in ("vert", "frag")):
+                cached["cache_hit"] = True
+                return cached
+        except (ValueError, AttributeError, OSError):
+            pass
     with tempfile.TemporaryDirectory(dir=cache) as folder:
         root = Path(folder)
         for stage in ("vert", "frag"):
             (root / ("scene." + stage)).write_text(prepare(request[stage]))
         run(root, glslang, "-V", "-R", "-l", "--auto-map-bindings", "--auto-map-locations",
             "--set-default-uniform-block", "RT32Plain", "0", "0", "scene.vert", "scene.frag")
-        result = {}
+        stages = {}
         for stage in ("vert", "frag"):
             path = root / (stage + ".spv")
             assign_slots(path, request["outputs"] if stage == "frag" else {})
-            info = json.loads(run(root, cross, path, "--reflect"))
-            if any(info.get(k) for k in ("ssbos", "images", "separate_images", "separate_samplers")):
-                raise ValueError("Unsupported shader resources")
-            if any(item.get("array") for item in info.get("textures", []) + info.get("ubos", [])):
-                raise ValueError("Descriptor arrays need consecutive Metal binding slots")
-            opts = ["--fixup-clipspace", "--flip-vert-y"] if stage == "vert" else []
-            info["msl"] = run(root, cross, path, "--msl", "--msl-version", "20100",
-                              "--msl-decoration-binding", *opts, "--rename-entry-point",
-                              "main", "scene_" + stage, stage).decode()
-            result[stage] = info
+            stages[stage] = path.read_bytes()
+        if workers:
+            jobs = {stage: workers.submit(cached_stage, stage, binary, compiler[1])
+                    for stage, binary in stages.items()}
+            result = {stage: job.result() for stage, job in jobs.items()}
+        else:
+            result = {stage: compile_stage(stage, binary, compiler[1])
+                      for stage, binary in stages.items()}
         tmp = root / "linked.json"
         tmp.write_text(json.dumps(result))
         tmp.replace(file)

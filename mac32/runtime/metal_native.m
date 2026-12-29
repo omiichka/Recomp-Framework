@@ -42,7 +42,16 @@ static id<MTLRenderCommandEncoder> encoder;
 static id<MTLTexture> outputImage;
 static BOOL flipX, flipY, linearFilter, logFrames;
 static unsigned draws, clears, uploads, stateChanges;
+// Texture uploads are accounted for separately from CPU buffer copies.
 static uint64_t uploadBytes;
+static BOOL fastBuffers;
+typedef struct {
+    uint64_t fullBytes, otherBytes, streamBytes, mappedBytes;
+    uint64_t translationNs, functionWaitNs, pipelineNs;
+    unsigned fullCopies, slices, pageAllocations, pageReuses;
+    unsigned pairHits, diskHits, translations, functionBuilds;
+} MTFrameStats;
+static MTFrameStats stats;
 static GLuint nextName = 1;
 static NSMutableDictionary *buffers, *images, *targets, *arrays, *shaders, *programs;
 static NSMutableDictionary *samplers, *depthStates, *fences, *queries, *strings;
@@ -62,6 +71,8 @@ static void stopMetal(NSString *reason) {
     fflush(stderr);
     exit(1);
 }
+
+#include "metal_native_stream.inc"
 
 static id<MTLCommandBuffer> batch(void) {
     if (!commands) {
@@ -90,6 +101,7 @@ static id<MTLCommandBuffer> submit(BOOL wait) {
         checkCommands(done);
         host_gpu_ms = (float)((done.GPUEndTime - done.GPUStartTime) * 1000);
     }];
+    retirePages(work);
     [work commit];
     commands = nil;
     if (wait)
@@ -108,7 +120,7 @@ BOOL mt_used_fx(void) {
 @public
     uint32_t address, length, mapOffset, mapLength, access;
     id<MTLBuffer> snapshot;
-    BOOL mapped;
+    BOOL mapped, streaming, explicitAppleFlush;
     unsigned dirtyStart, dirtyEnd;
 }
 @end
@@ -125,7 +137,9 @@ BOOL mt_used_fx(void) {
 static void changed(MTGuestBuffer *b, unsigned start, unsigned size) {
     if (!size || !b->snapshot)
         return;
-    if (size >= b->length/2 || b->length < 65536 || (b->length & 3)) {
+    // A mapped streaming store is read directly from guest memory when a
+    // draw specifies its footprint. Keep no stale fallback snapshot.
+    if (b->streaming || size >= b->length/2 || b->length < 65536 || (b->length & 3)) {
         b->snapshot = nil;
         b->dirtyEnd = 0;
         return;
@@ -143,18 +157,25 @@ static id<MTLBuffer> freeze(MTGuestBuffer *b) {
         if (!b->snapshot)
             stopMetal(@"Buffer allocation failed");
         b->dirtyEnd = 0;
-        uploadBytes += b->length;
+        stats.fullCopies++;
+        stats.fullBytes += b->length;
     } else if (b->dirtyEnd) {
         unsigned n = b->dirtyEnd-b->dirtyStart;
-        id<MTLBuffer> data = [gpu newBufferWithBytes:G2H(b->address+b->dirtyStart)
-                                            length:n options:MTLResourceStorageModeShared];
+        NSUInteger sourceOffset = 0;
+        const void *source = G2H(b->address+b->dirtyStart);
+        id<MTLBuffer> data;
+        if (fastBuffers)
+            data = copyStream(source, n, 0, &sourceOffset);
+        else
+            data = [gpu newBufferWithBytes:source length:n options:MTLResourceStorageModeShared];
         if (!data)
             stopMetal(@"Buffer upload allocation failed");
         endPass();
         id<MTLBlitCommandEncoder> blit = [batch() blitCommandEncoder];
-        [blit copyFromBuffer:data sourceOffset:0 toBuffer:b->snapshot destinationOffset:b->dirtyStart size:n];
+        [blit copyFromBuffer:data sourceOffset:sourceOffset toBuffer:b->snapshot destinationOffset:b->dirtyStart size:n];
         [blit endEncoding];
-        uploadBytes += n;
+        if (!fastBuffers)
+            stats.otherBytes += n;
         b->dirtyEnd = 0;
     }
     return b->snapshot;
@@ -209,6 +230,7 @@ ENTRY(BindBufferBase) {
 }
 ENTRY(BufferData) {
     MTGuestBuffer *b = bound(ARG(0));
+    b->streaming = fastBuffers && b->address && b->length == ARG(1);
     if (b->address)
         gfree(b->address);
     b->length = ARG(1);
@@ -218,6 +240,7 @@ ENTRY(BufferData) {
     if (ARG(2) && b->length)
         memcpy(G2H(b->address), G2H(ARG(2)), b->length);
     b->snapshot = nil;
+    b->dirtyEnd = 0;
     b->mapped = NO;
 }
 static void checkRange(MTGuestBuffer *b, unsigned offset, unsigned size) {
@@ -228,6 +251,9 @@ ENTRY(BufferSubData) {
     MTGuestBuffer *b = bound(ARG(0));
     checkRange(b, ARG(1), ARG(2));
     memcpy(G2H(b->address + ARG(1)), G2H(ARG(3)), ARG(2));
+    if (fastBuffers && b->snapshot && ARG(2) &&
+        (ARG(0) == GL_UNIFORM_BUFFER || ARG(2) >= b->length/2))
+        b->streaming = YES;
     changed(b,ARG(1),ARG(2));
 }
 static uint32_t mapBuffer(GLenum target, unsigned off, unsigned n, unsigned flags) {
@@ -235,6 +261,14 @@ static uint32_t mapBuffer(GLenum target, unsigned off, unsigned n, unsigned flag
     checkRange(b, off, n);
     if (b->mapped || !n)
         return 0;
+    // A first write to a static mesh can still use a persistent snapshot.
+    // Rewritten stores and unsynchronized maps use draw-local slices.
+    if (flags & GL_MAP_WRITE_BIT) {
+        stats.mappedBytes += n;
+        BOOL wholeWrite = b->snapshot && n >= b->length/2 && !(flags & GL_MAP_FLUSH_EXPLICIT_BIT);
+        if (fastBuffers && (wholeWrite || (flags & GL_MAP_UNSYNCHRONIZED_BIT)))
+            b->streaming = YES;
+    }
     b->mapped = YES;
     b->mapOffset = off;
     b->mapLength = n;
@@ -242,7 +276,11 @@ static uint32_t mapBuffer(GLenum target, unsigned off, unsigned n, unsigned flag
     return b->address + off;
 }
 ENTRY(MapBuffer) {
-    RETURN(mapBuffer(ARG(0), 0, bound(ARG(0))->length, ARG(1) == GL_READ_ONLY ? GL_MAP_READ_BIT : GL_MAP_WRITE_BIT));
+    MTGuestBuffer *b = bound(ARG(0));
+    unsigned flags = ARG(1) == GL_READ_ONLY ? GL_MAP_READ_BIT : GL_MAP_WRITE_BIT;
+    if (b->explicitAppleFlush)
+        flags |= GL_MAP_FLUSH_EXPLICIT_BIT;
+    RETURN(mapBuffer(ARG(0), 0, b->length, flags));
 }
 ENTRY(MapBufferRange) {
     RETURN(mapBuffer(ARG(0), ARG(1), ARG(2), ARG(3)));
@@ -257,7 +295,7 @@ ENTRY(UnmapBuffer) {
     MTGuestBuffer *b = bound(ARG(0));
     if (!b->mapped)
         RETURN(0);
-    if (b->access & GL_MAP_WRITE_BIT)
+    if ((b->access & GL_MAP_WRITE_BIT) && !(fastBuffers && (b->access & GL_MAP_FLUSH_EXPLICIT_BIT)))
         changed(b,b->mapOffset,b->mapLength);
     b->mapped = NO;
     RETURN(1);

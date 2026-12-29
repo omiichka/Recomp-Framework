@@ -12,6 +12,10 @@ typedef struct {
     MTFilter filter;
     id<MTLSamplerState> sampling;
     int maxLevel;
+#ifdef RT32_METAL_TEXTURE_LEVELS
+    unsigned baseLevel;
+    uint32_t writtenLevels;
+#endif
     MTLTextureSwizzleChannels swizzle;
     id<MTLTexture> view;
 }
@@ -126,6 +130,41 @@ static MTLPixelFormat pixelFormat(GLenum f) {
     }
 }
 
+#ifdef RT32_METAL_TEXTURE_LEVELS
+// Reserving a mip chain does not populate it. In particular a screen-space
+// lookup table may be rendered at level zero only. Large UV derivatives at
+// color edges must not select unwritten levels through a separate sampler.
+static void markLevelWritten(MTImage *im, unsigned level) {
+    if (!im || level >= 32)
+        return;
+    uint32_t bit = 1u << level;
+    if (!(im->writtenLevels & bit)) {
+        im->writtenLevels |= bit;
+        im->view = nil;
+    }
+}
+
+static NSRange visibleLevels(MTImage *im) {
+    NSUInteger count = im->tex.mipmapLevelCount;
+    if (count <= 1)
+        return NSMakeRange(0, count);
+    NSUInteger base = MIN((NSUInteger)im->baseLevel, count - 1);
+    NSUInteger last = MIN((NSUInteger)MAX(0, im->maxLevel), count - 1);
+    last = MAX(last, base);
+    // Mips can stream in from coarse to fine. Use the first contiguous
+    // resident range while finer levels are still missing.
+    NSUInteger first = base;
+    while (first <= last && !(im->writtenLevels & (1u << first)))
+        first++;
+    if (first > last)
+        return NSMakeRange(base, 1);
+    NSUInteger end = first + 1;
+    while (end <= last && (im->writtenLevels & (1u << end)))
+        end++;
+    return NSMakeRange(first, end - first);
+}
+#endif
+
 static void allocateImage(MTImage *im, GLenum target, GLenum format, unsigned w, unsigned h,
                           unsigned z, unsigned samples) {
     endPass();
@@ -157,6 +196,9 @@ static void allocateImage(MTImage *im, GLenum target, GLenum format, unsigned w,
     if (samples <= 1 && target != GL_RENDERBUFFER)
         d.mipmapLevelCount = 1 + (unsigned)floor(log2(MAX(MAX(w,h),d.depth)));
     im->view = nil;
+#ifdef RT32_METAL_TEXTURE_LEVELS
+    im->writtenLevels = 0;
+#endif
     im->tex = [gpu newTextureWithDescriptor:d];
     if (!im->tex)
         stopMetal([NSString stringWithFormat:@"Texture creation failed %ux%ux%u format=0x%x", w,h,z,format]);
@@ -357,6 +399,9 @@ static void upload(CPU *c, BOOL sub, BOOL compressed, BOOL volume) {
          toTexture:tex destinationSlice:array ? z+i : cubeSlice(target) destinationLevel:level
          destinationOrigin:MTLOriginMake(x,y,array ? 0 : z)];
     [blit endEncoding];
+#ifdef RT32_METAL_TEXTURE_LEVELS
+    markLevelWritten(im, level);
+#endif
     uploads++;
     uploadBytes += (uint64_t)line*rows*depth;
     // Loading screens may upload thousands of mips without presenting.
@@ -397,7 +442,30 @@ ENTRY(BindSampler) {
 ENTRY(GenerateMipmap) {
     endPass();
     id<MTLBlitCommandEncoder> blit = [batch() blitCommandEncoder];
+#ifdef RT32_METAL_TEXTURE_LEVELS
+    MTImage *im = imageFor(ARG(0));
+    if (!im || !im->tex || im->tex.mipmapLevelCount < 2) {
+        [blit endEncoding];
+        return;
+    }
+    NSUInteger first = MIN((NSUInteger)im->baseLevel, im->tex.mipmapLevelCount - 1);
+    NSUInteger last = MIN((NSUInteger)MAX(im->maxLevel, 0), im->tex.mipmapLevelCount - 1);
+    if (last > first) {
+        id<MTLTexture> tex = im->tex;
+        if (first || last + 1 != tex.mipmapLevelCount) {
+            NSUInteger slices = tex.textureType == MTLTextureTypeCube ? 6 : tex.arrayLength;
+            tex = [tex newTextureViewWithPixelFormat:tex.pixelFormat textureType:tex.textureType
+                          levels:NSMakeRange(first, last - first + 1) slices:NSMakeRange(0, slices)];
+            if (!tex)
+                stopMetal(@"Could not restrict generated mip range");
+        }
+        [blit generateMipmapsForTexture:tex];
+        for (NSUInteger level = first; level <= last; level++)
+            markLevelWritten(im, (unsigned)level);
+    }
+#else
     [blit generateMipmapsForTexture:imageFor(ARG(0))->tex];
+#endif
     [blit endEncoding];
 }
 ENTRY(TexImage2DMultisample) {
@@ -442,7 +510,13 @@ static id<MTLSamplerState> samplingState(MTImage *im) {
     if (f.compareMode == GL_COMPARE_REF_TO_TEXTURE)
         s.compareFunction = compareFunction(f.compare);
     s.lodMinClamp = MAX(0,f.lodMin);
+#ifdef RT32_METAL_TEXTURE_LEVELS
+    // LOD clamps belong to the sampler. Base/max level belong to the
+    // texture, even when the game overrides its sampler on a texture unit.
+    s.lodMaxClamp = MAX(s.lodMinClamp, f.lodMax);
+#else
     s.lodMaxClamp = MAX(s.lodMinClamp, MIN(f.lodMax,im->maxLevel));
+#endif
     s.maxAnisotropy = MAX(1, MIN(16,f.anisotropy));
     im->sampling = [gpu newSamplerStateWithDescriptor:s];
     return im->sampling;
@@ -462,14 +536,23 @@ static id<MTLTexture> sampledImage(MTImage *im) {
         return im->view;
     id<MTLTexture> tex = im->tex;
     MTLTextureSwizzleChannels s = im->swizzle;
-    if (s.red == MTLTextureSwizzleRed && s.green == MTLTextureSwizzleGreen &&
-        s.blue == MTLTextureSwizzleBlue && s.alpha == MTLTextureSwizzleAlpha)
+    NSRange levels = NSMakeRange(0, tex.mipmapLevelCount);
+#ifdef RT32_METAL_TEXTURE_LEVELS
+    levels = visibleLevels(im);
+#endif
+    BOOL identity = s.red == MTLTextureSwizzleRed && s.green == MTLTextureSwizzleGreen &&
+                    s.blue == MTLTextureSwizzleBlue && s.alpha == MTLTextureSwizzleAlpha;
+    if (identity && !levels.location && levels.length == tex.mipmapLevelCount)
         return tex;
     NSUInteger slices = tex.textureType == MTLTextureTypeCube ? 6 : tex.arrayLength;
-    im->view = [tex newTextureViewWithPixelFormat:tex.pixelFormat textureType:tex.textureType
-                       levels:NSMakeRange(0,tex.mipmapLevelCount) slices:NSMakeRange(0,slices) swizzle:s];
+    if (identity)
+        im->view = [tex newTextureViewWithPixelFormat:tex.pixelFormat textureType:tex.textureType
+                              levels:levels slices:NSMakeRange(0,slices)];
+    else
+        im->view = [tex newTextureViewWithPixelFormat:tex.pixelFormat textureType:tex.textureType
+                              levels:levels slices:NSMakeRange(0,slices) swizzle:s];
     if (!im->view)
-        stopMetal(@"Unsupported texture swizzle");
+        stopMetal(@"Could not create sampled texture view");
     return im->view;
 }
 static void parameter(MTImage *im, GLenum param, float v) {
@@ -490,7 +573,16 @@ static void parameter(MTImage *im, GLenum param, float v) {
     case GL_TEXTURE_COMPARE_FUNC: im->filter.compare = v; break;
     case GL_TEXTURE_MIN_LOD: im->filter.lodMin = v; break;
     case GL_TEXTURE_MAX_LOD: im->filter.lodMax = v; break;
-    case GL_TEXTURE_MAX_LEVEL: im->maxLevel = v; break;
+#ifdef RT32_METAL_TEXTURE_LEVELS
+    case GL_TEXTURE_BASE_LEVEL:
+        im->baseLevel = (unsigned)MAX(0.0f, v);
+        im->view = nil;
+        break;
+#endif
+    case GL_TEXTURE_MAX_LEVEL:
+        im->maxLevel = v;
+        im->view = nil;
+        break;
     case 0x84FE: im->filter.anisotropy = v; break;
     }
 }

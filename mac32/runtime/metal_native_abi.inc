@@ -81,6 +81,9 @@ static float textureValue(MTImage *im, unsigned parameter) {
     switch (parameter) {
     case GL_TEXTURE_MIN_FILTER: return im->filter.min;
     case GL_TEXTURE_MAG_FILTER: return im->filter.mag;
+#ifdef RT32_METAL_TEXTURE_LEVELS
+    case GL_TEXTURE_BASE_LEVEL: return im->baseLevel;
+#endif
     case GL_TEXTURE_MAX_LEVEL: return im->maxLevel;
     case GL_TEXTURE_MIN_LOD: return im->filter.lodMin;
     case GL_TEXTURE_MAX_LOD: return im->filter.lodMax;
@@ -203,7 +206,10 @@ ALIAS(VertexAttribPointerARB,VertexAttribPointer)
 // Hints and the guest driver's synchronization preferences have no storage
 // side effects. Buffer writes here use immutable snapshots.
 ENTRY(Hint) {}
-ENTRY(BufferParameteriAPPLE) {}
+ENTRY(BufferParameteriAPPLE) {
+    if (fastBuffers && ARG(1) == GL_BUFFER_FLUSHING_UNMAP_APPLE)
+        bound(ARG(0))->explicitAppleFlush = ARG(2) == 0;
+}
 ENTRY(ClampColorARB) {}
 ENTRY(SampleMaski) {
     if (ARG(1) != UINT32_MAX)
@@ -256,7 +262,13 @@ BOOL mt_start(CAMetalLayer *layer) {
     presenter = [[RT32MetalPresenter alloc] initWithDevice:gpu format:surface.pixelFormat];
     if (!presenter)
         return NO;
+#ifdef RT32_METAL_TEXTURE_LEVELS
+    fprintf(stderr, "[metal-native] texture_levels=resident\n");
+#endif
     logFrames = !getenv("RT32_METAL_STATS") || strcmp(getenv("RT32_METAL_STATS"),"0");
+    fastBuffers = rt32_game.gl_fast_buffers && !getenv("RT32_NO_MAPFIX");
+    idlePages[0] = [NSMutableArray array];
+    idlePages[1] = [NSMutableArray array];
     buffers = [NSMutableDictionary dictionary];
     boundBuffers = [NSMutableDictionary dictionary];
     targets = [NSMutableDictionary dictionary];
@@ -301,6 +313,7 @@ BOOL mt_start(CAMetalLayer *layer) {
     equations(GL_FUNC_ADD,GL_FUNC_ADD);
     for (unsigned i = 0; i < 8; i++)
         blend[i].mask = MTLColorWriteMaskAll;
-    fprintf(stderr,"[metal-native] device=%s renderer=Metal layer=CAMetalLayer\n",gpu.name.UTF8String);
+    fprintf(stderr,"[metal-native] device=%s renderer=Metal layer=CAMetalLayer stream_buffers=%d parallel_shaders=%d\n",
+            gpu.name.UTF8String, fastBuffers, parallelShaders);
     return YES;
 }

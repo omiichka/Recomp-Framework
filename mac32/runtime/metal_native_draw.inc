@@ -49,6 +49,9 @@ static void resizeWindowImage(unsigned w, unsigned h) {
     allocateImage(objectFor(images,windowTarget->depth.name), GL_RENDERBUFFER,GL_DEPTH24_STENCIL8,w,h,1,1);
 }
 static void attachPass(MTLRenderPassAttachmentDescriptor *d, MTAttachment a, BOOL clear) {
+#ifdef RT32_METAL_TEXTURE_LEVELS
+    markLevelWritten(images[@(a.name)], a.level);
+#endif
     d.texture = textureOf(a);
     d.level = a.level;
     if (d.texture.textureType == MTLTextureType3D)
@@ -391,8 +394,8 @@ static id<MTLRenderPipelineState> currentPipeline(void) {
     if (cached)
         return cached;
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-    d.vertexFunction = program->functions[0];
-    d.fragmentFunction = program->functions[1];
+    d.vertexFunction = stageFunction(program->builds[0]);
+    d.fragmentFunction = stageFunction(program->builds[1]);
     d.depthAttachmentPixelFormat = key.depth;
     d.stencilAttachmentPixelFormat = key.stencil;
     d.rasterSampleCount = MAX(1u,key.samples);
@@ -426,7 +429,9 @@ static id<MTLRenderPipelineState> currentPipeline(void) {
     }
     d.vertexDescriptor = v;
     NSError *issue = nil;
+    uint64_t start = host_uptime_ns();
     cached = [gpu newRenderPipelineStateWithDescriptor:d error:&issue];
+    stats.pipelineNs += host_uptime_ns() - start;
     if (!cached)
         stopMetal(issue.description);
     program->pipelines[lookup] = cached;
@@ -445,25 +450,73 @@ static MTLPrimitiveType primitive(GLenum mode) {
     }
 }
 
+#include "metal_native_ranges.inc"
+
 static void draw(GLenum mode,unsigned first,unsigned count,GLenum type,unsigned offset,int base,unsigned instances) {
     if (!instances || !count || !viewport.width || !viewport.height || (cullTest && face == GL_FRONT_AND_BACK))
         return;
     if (!program || !program->generation)
         stopMetal(@"Draw without a linked vertex/fragment program");
     @autoreleasepool {
-        // Upload pending ranges before the render encoder is opened.
-        for (NSDictionary *input in program->stages[0][@"inputs"]) {
-            MTAttribute a = *attribute([program->attributes[input[@"name"]] unsignedIntValue]);
-            if (a.enabled)
-                freeze(buffers[@(a.buffer)]);
+        // A persistent snapshot may need a blit. Finish all such uploads
+        // before opening the render encoder.
+        id<MTLBuffer> indexData = nil;
+        NSUInteger indexOffset = 0;
+        const uint8_t *indices = NULL;
+        unsigned indexStride = type == GL_UNSIGNED_SHORT ? 2 : 4;
+        if (type) {
+            if (type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_INT)
+                stopMetal(@"Unsupported index type");
+            MTGuestBuffer *ib = buffers[@(vao->indices)];
+            if (!ib || count > UINT32_MAX/indexStride)
+                stopMetal(@"Invalid index buffer");
+            checkRange(ib, offset, count*indexStride);
+            indices = G2H(ib->address + offset);
+            indexData = prepareIndices(ib, offset, count*indexStride, &indexOffset);
+            if (!indexData)
+                stopMetal(@"Missing index data");
         }
-        if (type)
-            freeze(buffers[@(vao->indices)]);
+
+        MTVertexBounds bounds = {0};
+        MTVertexSlice slices[17] = {0};
+        unsigned sliceCount = 0;
+        unsigned sliceForInput[16] = {0};
+        id<MTLBuffer> vertexData[17] = {nil};
+        NSArray *inputs = program->stages[0][@"inputs"];
+        if (inputs.count > 16)
+            stopMetal(@"Vertex layout exceeds 16 inputs");
+        for (NSDictionary *input in inputs) {
+            unsigned loc = [input[@"location"] unsignedIntValue];
+            if (loc >= 16)
+                stopMetal(@"Invalid vertex input location");
+            MTAttribute a = *attribute([program->attributes[input[@"name"]] unsignedIntValue]);
+            if (!a.enabled)
+                continue;
+            MTGuestBuffer *buffer = buffers[@(a.buffer)];
+            if (!buffer || a.offset >= buffer->length)
+                stopMetal([NSString stringWithFormat:@"Missing vertex buffer for %@",input[@"name"]]);
+            if (buffer->streaming) {
+                if (!bounds.ready && !a.divisor)
+                    bounds = vertexBounds(mode, first, count, indexStride, indices, base);
+                sliceForInput[loc] = planVertexSlice(slices, &sliceCount, a, buffer, bounds, instances);
+            }
+            if (!sliceForInput[loc])
+                freeze(buffer);
+        }
+        for (unsigned i = 1; i <= sliceCount; i++) {
+            MTVertexSlice *slice = &slices[i];
+            MTGuestBuffer *buffer = buffers[@(slice->name)];
+            vertexData[i] = copyStream(G2H(buffer->address + slice->start), slice->end - slice->start,
+                                       slice->start - slice->binding, &slice->offset);
+        }
         for (int stage = 0; stage < 2; stage++)
             for (NSDictionary *block in program->stages[stage][@"ubos"]) {
                 NSNumber *index = program->blockIndices[block[@"name"]];
-                if (index)
-                    freeze(buffers[@(uniformPoints[program->bufferPoints[index.unsignedIntValue]])]);
+                if (!index)
+                    continue;
+                MTGuestBuffer *uniform = buffers[@(uniformPoints[program->bufferPoints[index.unsignedIntValue]])];
+                if (uniform && !uniform->streaming)
+                    freeze(uniform);
             }
         startPass(0,NO,NO);
         int x = scissorTest ? MAX(scissor[0],0) : 0;
@@ -490,30 +543,24 @@ static void draw(GLenum mode,unsigned first,unsigned count,GLenum type,unsigned 
                 [encoder setVertexBytes:neutral length:16 atIndex:15+loc];
                 continue;
             }
-            id<MTLBuffer> data = freeze(buffers[@(a.buffer)]);
-            if (!data || a.offset >= data.length)
-                stopMetal([NSString stringWithFormat:@"Missing vertex buffer for %@",input[@"name"]]);
-            [encoder setVertexBuffer:data offset:a.offset & ~3u atIndex:15+loc];
+            unsigned slot = sliceForInput[loc];
+            NSUInteger binding = a.offset & ~3u;
+            id<MTLBuffer> data;
+            if (slot) {
+                data = vertexData[slot];
+                binding = slices[slot].offset + binding - slices[slot].start;
+            } else {
+                MTGuestBuffer *buffer = buffers[@(a.buffer)];
+                data = buffer->snapshot;
+            }
+            [encoder setVertexBuffer:data offset:binding atIndex:15+loc];
         }
         bindStage(0);
         bindStage(1);
         if (type) {
-            if (type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_INT)
-                stopMetal(@"Unsupported index type");
-            unsigned stride = type == GL_UNSIGNED_SHORT ? 2 : 4;
-            MTGuestBuffer *ib = buffers[@(vao->indices)];
-            if (!ib || count > UINT32_MAX/stride)
-                stopMetal(@"Invalid index buffer");
-            checkRange(ib,offset,count*stride);
-            MTLIndexType it = stride == 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
-            id<MTLBuffer> indexData = freeze(ib);
-            if (offset & 3) {
-                indexData = [gpu newBufferWithBytes:G2H(ib->address+offset) length:count*stride
-                                options:MTLResourceStorageModeShared];
-                offset = 0;
-            }
+            MTLIndexType it = indexStride == 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
             [encoder drawIndexedPrimitives:primitive(mode) indexCount:count indexType:it indexBuffer:indexData
-                     indexBufferOffset:offset instanceCount:instances baseVertex:base baseInstance:0];
+                     indexBufferOffset:indexOffset instanceCount:instances baseVertex:base baseInstance:0];
         } else
             [encoder drawPrimitives:primitive(mode) vertexStart:first vertexCount:count instanceCount:instances];
         draws++;
@@ -547,43 +594,8 @@ static id<MTLTexture> resolvedColor(MTAttachment a) {
     return result;
 }
 
-static void copyArea(MTAttachment src, MTAttachment dst, CPU *c, BOOL color) {
-    id<MTLTexture> from = color ? resolvedColor(src) : textureOf(src);
-    id<MTLTexture> to = textureOf(dst);
-    int sx = (int)ARG(0), sy = (int)ARG(1), dx = (int)ARG(4), dy = (int)ARG(5);
-    int width = (int)ARG(2)-sx, height = (int)ARG(3)-sy;
-    if (!from || !to || width <= 0 || height <= 0 || (int)ARG(6)-dx != width || (int)ARG(7)-dy != height ||
-        from.pixelFormat != to.pixelFormat || from.sampleCount != to.sampleCount)
-        stopMetal(@"Unsupported offscreen blit conversion");
-    id<MTLBlitCommandEncoder> blit = [batch() blitCommandEncoder];
-    [blit copyFromTexture:from sourceSlice:src.layer sourceLevel:src.level sourceOrigin:MTLOriginMake(sx,sy,0)
-               sourceSize:MTLSizeMake(width,height,1) toTexture:to destinationSlice:dst.layer
-         destinationLevel:dst.level destinationOrigin:MTLOriginMake(dx,dy,0)];
-    [blit endEncoding];
-}
-ENTRY(BlitFramebuffer) {
-    endPass();
-    MTAttachment source = colorAt(readTarget,readTarget->read);
-    if (drawTarget == windowTarget && readTarget != windowTarget && ARG(8) == GL_COLOR_BUFFER_BIT) {
-        int w = abs((int)ARG(6)-(int)ARG(4));
-        int h = abs((int)ARG(7)-(int)ARG(5));
-        if (!w || !h)
-            return;
-        resizeWindowImage(w,h);
-        outputImage = resolvedColor(source);
-        flipX = ((int)ARG(2)<(int)ARG(0)) != ((int)ARG(6)<(int)ARG(4));
-        flipY = ((int)ARG(3)<(int)ARG(1)) == ((int)ARG(7)<(int)ARG(5));
-        linearFilter = ARG(9) == GL_LINEAR;
-        return;
-    }
-    if (ARG(8) & GL_COLOR_BUFFER_BIT)
-        copyArea(source,colorAt(drawTarget,drawTarget->draw[0]),c,YES);
-    if (ARG(8) & GL_DEPTH_BUFFER_BIT)
-        copyArea(readTarget->depth,drawTarget->depth,c,NO);
-    if ((ARG(8)&GL_STENCIL_BUFFER_BIT) && (!(ARG(8)&GL_DEPTH_BUFFER_BIT) ||
-        readTarget->stencil.name != readTarget->depth.name))
-        copyArea(readTarget->stencil,drawTarget->stencil,c,NO);
-}
+#include "metal_native_blit.inc"
+
 static void readback(id<MTLTexture> tex,unsigned level,unsigned slice,unsigned x,unsigned y,
                      unsigned w,unsigned h,BOOL rgba,BOOL compressed,uint32_t pointer) {
     endPass();
@@ -644,6 +656,19 @@ void mt_present(unsigned frame) {
     static unsigned samples;
     endPass();
     id<MTLTexture> source = outputImage ?: textureOf(windowTarget->colors[0]);
+#ifdef RT32_METAL_TEXTURE_LEVELS
+    // MetalFX consumes just the presented image. Its staging copy may
+    // have only one level even if the render target reserved a whole chain.
+    if (source.textureType == MTLTextureType2D && source.mipmapLevelCount > 1) {
+        static id<MTLTexture> lastSource, firstLevel;
+        if (source != lastSource) {
+            firstLevel = [source newTextureViewWithPixelFormat:source.pixelFormat textureType:MTLTextureType2D
+                                          levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1)];
+            lastSource = source;
+        }
+        source = firstLevel ?: source;
+    }
+#endif
     submit(NO);
     id<CAMetalDrawable> drawable = [surface nextDrawable];
     BOOL shown = NO;
@@ -674,11 +699,23 @@ void mt_present(unsigned frame) {
             total = worst = samples = 0;
         }
     }
-    if (logFrames || frame == 1 || us > 50000)
+    if (logFrames || frame == 1 || us > 50000) {
+        uint64_t bufferBytes = stats.fullBytes + stats.otherBytes + stats.streamBytes;
         fprintf(stderr,"[metal-frame] frame=%u interval_us=%llu backend=native draws=%u clears=%u "
-                "new_pipelines=%u uploads=%u bytes=%llu presented=%d fx=%d gpu_ms=%.2f\n",
-                frame,(unsigned long long)us,draws,clears,stateChanges,uploads,(unsigned long long)uploadBytes,
-                shown,shown && presenter.usedMetalFX,(double)host_gpu_ms);
+                "new_pipelines=%u uploads=%u bytes=%llu presented=%d fx=%d gpu_ms=%.2f "
+                "buffer_bytes=%llu texture_bytes=%llu mapped_bytes=%llu full_copies=%u full_bytes=%llu "
+                "stream_bytes=%llu slices=%u pages_new=%u pages_reused=%u "
+                "pair_hits=%u disk_hits=%u translated=%u functions_new=%u "
+                "translate_ms=%.2f function_wait_ms=%.2f pipeline_ms=%.2f\n",
+                frame, (unsigned long long)us, draws, clears, stateChanges, uploads,
+                (unsigned long long)(bufferBytes + uploadBytes), shown, shown && presenter.usedMetalFX,
+                (double)host_gpu_ms, (unsigned long long)bufferBytes, (unsigned long long)uploadBytes,
+                (unsigned long long)stats.mappedBytes, stats.fullCopies, (unsigned long long)stats.fullBytes,
+                (unsigned long long)stats.streamBytes, stats.slices, stats.pageAllocations, stats.pageReuses,
+                stats.pairHits, stats.diskHits, stats.translations, stats.functionBuilds,
+                stats.translationNs / 1e6, stats.functionWaitNs / 1e6, stats.pipelineNs / 1e6);
+    }
+    stats = (MTFrameStats){0};
     outputImage = nil;
     draws = clears = stateChanges = uploads = 0;
     uploadBytes = 0;

@@ -1393,6 +1393,10 @@ void host_show_cursor(int show) {
     if (engine_width < 1 || engine_height < 1)
         return;
     NSSize drawable = [self convertSizeToBacking:self.bounds.size];
+#ifdef RT32_METAL_WINDOW_INPUT
+    if (drawable.width < 1 || drawable.height < 1)
+        return;
+#endif
     float scale = (float)MIN(drawable.width / engine_width, drawable.height / engine_height);
     gl_win_scale = scale;
     gl_win_off_x = (float)((drawable.width - engine_width * scale) / 2);
@@ -1474,6 +1478,33 @@ void host_show_cursor(int show) {
 
 // ---- mouse ----
 extern volatile int rt_mouse_detached;
+#ifdef RT32_METAL_WINDOW_INPUT
+// Invert the Carbon mapping for absolute cursor warps. CoreGraphics takes
+// global points measured from the top of the primary screen.
+int rt32_warp_viewport(double u, double v) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            rt32_warp_viewport(u, v);
+        });
+        return 0;
+    }
+    NSWindow *window = game_view.window;
+    if (!window.isKeyWindow || !NSApp.isActive || rt_mouse_detached)
+        return 0;
+    NSRect area = [game_view convertRectToBacking:game_view.bounds];
+    area = NSInsetRect(area, gl_win_off_x, gl_win_off_y);
+    if (NSIsEmptyRect(area))
+        return 0;
+    double x = MIN(MAX(u * area.size.width, 0.0), area.size.width - 1);
+    double y = MIN(MAX(v * area.size.height, 0.0), area.size.height - 1);
+    NSPoint pixel = NSMakePoint(NSMinX(area) + x, NSMaxY(area) - y);
+    NSPoint point = [game_view convertPointFromBacking:pixel];
+    NSPoint screen = [window convertPointToScreen:[game_view convertPoint:point toView:nil]];
+    NSScreen *primary = NSScreen.screens.firstObject;
+    return host_mouse_warp(screen.x, NSMaxY(primary.frame) - screen.y);
+}
+#endif
+
 // Mouse look: macOS does not reliably keep the pointer frozen while it is detached from the mouse (the game sets
 // that from its own thread), so the hidden pointer drifts off the window and a click then lands on another app,
 // which deactivates the game (pause menu) and makes menu clicks miss. While detached and active, pin the pointer
